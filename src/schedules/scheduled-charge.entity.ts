@@ -1,6 +1,15 @@
 import { Entity, PrimaryGeneratedColumn, Column, Index, CreateDateColumn, UpdateDateColumn } from 'typeorm';
 
+export interface LoanTerms {
+  name: string;
+  principal: number;
+  tea: number;
+  months: number;
+  customPayment: number | null;
+}
+
 @Entity('scheduled_charges')
+@Index('scheduled_charges_loan_key_unique', ['userId', 'loanKey'], { unique: true })
 export class ScheduledCharge {
   @PrimaryGeneratedColumn()
   id: number;
@@ -44,6 +53,12 @@ export class ScheduledCharge {
 
   @Column({ type: 'boolean', default: true })
   active: boolean;
+
+  @Column({ name: 'loan_key', type: 'varchar', length: 80, nullable: true })
+  loanKey?: string | null;
+
+  @Column({ name: 'loan_terms', type: 'jsonb', nullable: true })
+  loanTerms?: LoanTerms | null;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;

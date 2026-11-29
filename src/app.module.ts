@@ -10,6 +10,7 @@ import { AccesoriosModule } from './accesorios/accesorios.module';
 import { TrackingModule } from './tracking/tracking.module';
 import { VentaModule } from './venta/venta.module';
 import { AuthModule } from './auth/auth.module';
+import { TextVerifiedModule } from './textverified/textverified.module';
 import { GastosModule } from './gastos/gastos.module';
 import { WalletModule } from './wallet/wallet.module';
 import { CardsModule } from './cards/cards.module';
@@ -81,6 +82,7 @@ import { AppCacheInvalidator } from './common/app-cache';
     }),
     TypeOrmModule.forFeature([EbayPawn, EbaySearchItem, EbaySearchState, EbayViewedItem, EbayBlockedStore]),
     AuthModule,
+    TextVerifiedModule,
     GastosModule,
     WalletModule,
     CardsModule,

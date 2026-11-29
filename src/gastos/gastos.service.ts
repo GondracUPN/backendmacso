@@ -1,4 +1,5 @@
 import { addMonth } from '../schedules/month-date';
+import { LOAN_PAYMENT_CONCEPT } from '../schedules/loan-payment';
 ﻿import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConflictException } from '@nestjs/common';
@@ -431,6 +432,7 @@ export class GastosService {
     }
     if (g.saleId) throw new BadRequestException('Este ingreso está vinculado a una venta. Edítalo desde la venta.');
     if (g.itfIngresoId) throw new BadRequestException('El ITF automático se modifica desde su ingreso.');
+    if (g.concepto === LOAN_PAYMENT_CONCEPT && g.scheduledChargeId) throw new BadRequestException('Esta cuota forma parte del historial del préstamo.');
     const wasIncome = g.concepto === 'ingreso';
 
     if (dto.concepto !== undefined) g.concepto = normConcept(dto.concepto);
@@ -514,6 +516,7 @@ export class GastosService {
     if (role !== 'admin' && g.userId !== userId) throw new ForbiddenException('No autorizado');
     if (g.saleId) throw new BadRequestException('Este ingreso está vinculado a una venta. Elimina la venta para borrar sus cobros.');
     if (g.itfIngresoId) throw new BadRequestException('El ITF automático se elimina junto con su ingreso.');
+    if (g.concepto === LOAN_PAYMENT_CONCEPT && g.scheduledChargeId) throw new BadRequestException('Esta cuota forma parte del historial del préstamo.');
     if (g.concepto === 'gastos_recurrentes' || g.concepto === 'gastos_mensuales') {
       const query = this.schedulesRepo
         .createQueryBuilder('schedule')

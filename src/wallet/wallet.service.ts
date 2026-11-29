@@ -10,12 +10,10 @@ export class WalletService {
   ) {}
 
   async getOrCreate(userId: number) {
-    let w = await this.repo.findOne({ where: { userId } });
-    if (!w) {
-      w = this.repo.create({ userId, efectivoPen: '0', efectivoUsd: '0' });
-      w = await this.repo.save(w);
-    }
-    return w;
+    const wallet = await this.repo.findOne({ where: { userId } });
+    if (wallet) return wallet;
+    await this.repo.createQueryBuilder().insert().values({ userId }).orIgnore().execute();
+    return this.repo.findOneByOrFail({ userId });
   }
 
   async upsert(userId: number, pen: number, usd: number) {
