@@ -12,6 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { CardsService } from './cards.service';
+import { CardBillingCycle } from './card.entity';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -71,6 +72,16 @@ export class CardsController {
       creditLineUsd:
         body.creditLineUsd != null ? Number(body.creditLineUsd) : undefined,
     });
+  }
+
+  @Patch(':id/billing-cycles/:month')
+  saveBillingCycle(
+    @CurrentUser() user: JwtUserPayload,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('month') month: string,
+    @Body() cycle: CardBillingCycle,
+  ) {
+    return this.svc.saveBillingCycle(user.userId, user.role, id, month, cycle);
   }
 
   @Patch(':id')

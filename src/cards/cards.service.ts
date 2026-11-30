@@ -1,7 +1,7 @@
-import { Injectable, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { Card } from './card.entity';
+import { Card, CardBillingCycle } from './card.entity';
 import { Gasto } from '../gastos/entities/gasto.entity';
 import { Role } from '../auth/entities/user.entity';
 import { ConfigService } from '@nestjs/config';
@@ -76,12 +76,38 @@ export class CardsService {
     if (role !== 'admin' && c.userId !== userId) {
       throw new ForbiddenException('No autorizado');
     }
-    c.creditLine = (Number(creditLine) || 0).toFixed(2);
+    const changes: Partial<Card> = { creditLine: (Number(creditLine) || 0).toFixed(2) };
     if (opts?.creditLinePen !== undefined)
-      c.creditLinePen = (Number(opts.creditLinePen) || 0).toFixed(2);
+      changes.creditLinePen = (Number(opts.creditLinePen) || 0).toFixed(2);
     if (opts?.creditLineUsd !== undefined)
-      c.creditLineUsd = (Number(opts.creditLineUsd) || 0).toFixed(2);
-    return this.repo.save(c);
+      changes.creditLineUsd = (Number(opts.creditLineUsd) || 0).toFixed(2);
+    await this.repo.update(id, changes);
+    return { ...c, ...changes };
+  }
+
+  async saveBillingCycle(userId: number, role: Role, id: number, month: string, input: CardBillingCycle) {
+    const { from, to, due } = input ?? {};
+    const validDate = (value: unknown): value is string => {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const date = new Date(`${value}T00:00:00Z`);
+      return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+    };
+    if (!validDate(from) || !validDate(to) || !validDate(due) || from > to || to >= due || due.slice(0, 7) !== month) {
+      throw new BadRequestException('Revisa el período y el vencimiento del mes de pago.');
+    }
+    const cycle: CardBillingCycle = { from, to, due };
+    const result = await this.repo.createQueryBuilder()
+      .update(Card)
+      .set({ billingCycles: () =>
+        'billing_cycles || jsonb_build_object(CAST(:month AS text), CAST(:cycle AS jsonb))',
+      })
+      .where('id = :id', { id })
+      .andWhere(role === 'admin' ? '1 = 1' : 'user_id = :userId', { userId })
+      .setParameters({ month, cycle: JSON.stringify(cycle) })
+      .returning('billing_cycles')
+      .execute();
+    if (!result.affected) throw new NotFoundException('No se encontró la tarjeta.');
+    return { id, billingCycles: result.raw[0].billing_cycles };
   }
 
   async remove(userId: number, role: Role, id: number) {
@@ -204,6 +230,7 @@ export class CardsService {
         available: +available.toFixed(2),
         usedPen: +uPen.toFixed(2),
         usedUsd: +uUsd.toFixed(2),
+        billingCycles: c.billingCycles,
       };
     });
   }

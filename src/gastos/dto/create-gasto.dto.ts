@@ -8,6 +8,7 @@ import {
   IsPositive,
   IsString,
   MaxLength,
+  Matches,
   Min,
   ValidateIf,
   IsBoolean,
@@ -62,6 +63,10 @@ export class CreateGastoDto {
 
   @IsIn(['debito', 'credito'])
   metodoPago: 'debito' | 'credito';
+
+  @IsOptional()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  cicloOverride?: string;
 
   // Tarjeta usada si metodoPago === 'credito'
   @ValidateIf((o) => o.metodoPago === 'credito')

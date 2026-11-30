@@ -6,6 +6,12 @@ import {
   CreateDateColumn,
 } from 'typeorm';
 
+export type CardBillingCycle = {
+  from: string;
+  to: string;
+  due: string;
+};
+
 @Entity('cards')
 export class Card {
   @PrimaryGeneratedColumn()
@@ -28,6 +34,9 @@ export class Card {
 
   @Column({ type: 'numeric', precision: 12, scale: 2, nullable: true })
   creditLineUsd?: string | null;
+
+  @Column({ name: 'billing_cycles', type: 'jsonb', default: () => "'{}'::jsonb" })
+  billingCycles: Record<string, CardBillingCycle>;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;

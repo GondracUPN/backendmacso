@@ -115,7 +115,7 @@ export class GastosService {
 
   private async isConceptAllowed(concepto: string, metodoPago: 'debito' | 'credito', userId: number) {
     const allowedDeb = new Set(['comida', 'gusto', 'ingreso', 'itf', 'pago_tarjeta', 'retiro_agente', 'gastos_recurrentes', 'transporte', 'pago_envios', 'cashback', 'bolsa']);
-    const allowedCred = new Set(['comida', 'gusto', 'inversion', 'pago_envios', 'deuda_cuotas', 'gastos_recurrentes', 'desgravamen', 'transporte', 'reinicio', 'cashback']);
+    const allowedCred = new Set(['comida', 'gusto', 'inversion', 'pago_envios', 'deuda_cuotas', 'gastos_recurrentes', 'desgravamen', 'intereses', 'transporte', 'reinicio', 'cashback']);
     if (metodoPago === 'debito' && allowedDeb.has(concepto)) return true;
     if (metodoPago === 'credito' && allowedCred.has(concepto)) return true;
     return this.catalogService.isExpenseConceptAllowed(concepto, metodoPago, userId);
@@ -182,6 +182,7 @@ export class GastosService {
       destinatario500: cantidad500 ? dto.destinatario500 : null,
       fecha: dto.fecha,
       metodoPago,
+      cicloOverride: metodoPago === 'credito' ? (dto.cicloOverride ?? null) : null,
       // Guardamos la "tarjeta" para ambos métodos (débito=banco, crédito=tarjeta)
       tarjeta: dto.tarjeta ?? null,
       // si es pago a tarjeta hecho desde DÉBITO: destino a quien se paga
