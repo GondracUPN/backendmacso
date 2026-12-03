@@ -9,6 +9,7 @@ import { ProductoValor } from '../producto/producto-valor.entity';
 import { ProductoDetalle } from '../producto/producto-detalle.entity';
 import { Tracking } from '../tracking/tracking.entity';
 import { Venta } from '../venta/venta.entity';
+import { desgloseVentaConAccesorios } from '../venta/reparto-venta-equipo';
 import { Gasto } from '../gastos/entities/gasto.entity';
 import { In } from 'typeorm';
 import { aggregateProfitByPeriod, type GroupBy, type ProfitInput } from './profit.utils';
@@ -315,7 +316,11 @@ const sellerMetrics = (venta: Venta, seller: string, source: 'producto' | 'venta
     );
     const tc = splitTipoCambio(venta, target);
     const income = precioVentaTotal / 2;
-    const cost = (valorUsd / 2) * tc + (envioSoles / 2);
+    const cambioBase = Number(venta.tipoCambio || tc);
+    const diferenciaCambio = venta.producto?.valor?.monedaCompra === 'PEN' ? 0 : valorUsd * (tc - cambioBase);
+    const incluyeAccesorios = venta.distribucionStock?.some((part) => part.nombre && part.productoId !== venta.productoId);
+    const cost = incluyeAccesorios && historicalCost != null ? (historicalCost + diferenciaCambio) / 2
+      : (valorUsd * tc + envioSoles) / 2;
     const ganancia = income - cost;
     const porcentaje = cost > 0 ? (ganancia / cost) * 100 : 0;
     return {
@@ -1560,15 +1565,18 @@ export class AnalyticsService {
       && (!params.estadoTracking || (product.tracking || []).some((row) => row.estado === params.estadoTracking));
     const selectedProducts = productos.filter(selected);
     const selectedIds = new Set(selectedProducts.map((product) => product.id));
-    const filteredSales = ventas.filter((sale) => selectedIds.has(sale.productoId) && inRange(sale.fechaVenta));
-    const saleRows = filteredSales.map((sale) => {
-      const product = productsById.get(sale.productoId)!;
+    const createSaleRows = (sale: Venta) => {
+      const product = productsById.get(sale.productoId);
+      if (!product) return [];
       const totalCost = saleCost(sale, productsById);
       const sellerPart = seller ? sellerMetrics(sale, seller, 'venta', totalCost) : null;
-      if (seller && !sellerPart) return null;
-      const income = roundMoney(sellerPart ? sellerPart.income : Number(sale.precioVenta || 0));
-      const cost = totalCost == null ? null : roundMoney(sellerPart ? sellerPart.cost : totalCost);
-      return {
+      if (seller && !sellerPart) return [];
+      const share = sellerPart?.share ?? 1;
+      const included = desgloseVentaConAccesorios(sale).filter((part) => part.nombre && part.productoId !== sale.productoId);
+      const refund = included.length ? Number(sale.precioDevuelto || 0) * share : 0;
+      const income = roundMoney((sellerPart ? sellerPart.income : Number(sale.precioVenta || 0)) - refund);
+      const cost = totalCost == null ? null : roundMoney((sellerPart ? sellerPart.cost : totalCost) - refund);
+      const row = {
         id: sale.id,
         productoId: product.id,
         category: String(product.tipo || 'otro').toLowerCase(),
@@ -1577,16 +1585,43 @@ export class AnalyticsService {
         state: product.estado || 'Sin estado',
         date: String(sale.fechaVenta).slice(0, 10),
         purchaseDate: dateKey(product.valor?.fechaCompra),
-        units: Number(sale.cantidad || 1) * (sellerPart?.share ?? 1),
+        units: Number(sale.cantidad || 1) * share,
         income,
         cost,
         profit: cost == null ? null : roundMoney(income - cost),
         days: daysBetween(product.valor?.fechaCompra, sale.fechaVenta),
       };
-    }).filter(Boolean) as Array<{ id: number; productoId: number; category: string; name: string; model: string; state: string; date: string; purchaseDate: string; units: number; income: number; cost: number | null; profit: number | null; days: number | null }>;
-
+      if (!included.length) return [row];
+      const accessories = included.map((part) => {
+        const lot = productsById.get(part.productoId);
+        const accessoryIncome = roundMoney(Number(part.ingreso || 0) * share);
+        const accessoryCost = part.ganancia == null ? null : roundMoney(Number(part.costo) * share);
+        return {
+          ...row, productoId: part.productoId, category: 'accesorios', name: part.nombre as string,
+          model: part.nombre as string, state: lot?.estado || 'Sin estado',
+          purchaseDate: dateKey(lot?.valor?.fechaCompra), days: daysBetween(lot?.valor?.fechaCompra, sale.fechaVenta),
+          units: part.cantidad * share, income: accessoryIncome, cost: accessoryCost,
+          profit: accessoryCost == null ? null : roundMoney(accessoryIncome - accessoryCost),
+        };
+      });
+      const equipmentIncome = roundMoney(income - accessories.reduce((total, part) => total + part.income, 0));
+      const equipmentCost = cost == null ? null : roundMoney(cost - accessories.reduce((total, part) => total + Number(part.cost), 0));
+      return [{
+        ...row, income: equipmentIncome, cost: equipmentCost,
+        profit: equipmentCost == null ? null : roundMoney(equipmentIncome - equipmentCost),
+      }, ...accessories];
+    };
+    const fullSaleIds = new Set<number>();
+    const allSaleRows = ventas.filter((sale) => sale.fechaVenta).flatMap((sale) => {
+      const rows = createSaleRows(sale);
+      const selectedRows = rows.filter((row) => selectedIds.has(row.productoId)
+        || (!productsById.has(row.productoId) && !params.tipo && selectedIds.has(sale.productoId)));
+      if (selectedRows.length && selectedRows.length === rows.length && inRange(sale.fechaVenta)) fullSaleIds.add(sale.id);
+      return selectedRows;
+    });
+    const saleRows = allSaleRows.filter((row) => inRange(row.date));
     const totals = financialTotals(saleRows);
-    const paymentRows = this.gastoRepo && saleRows.length ? await this.gastoRepo.find({ where: { saleId: In(saleRows.map((row) => row.id)) } }) : [];
+    const paymentRows = this.gastoRepo && fullSaleIds.size ? await this.gastoRepo.find({ where: { saleId: In([...fullSaleIds]) } }) : [];
     const coveredSaleIds = new Set(paymentRows.filter((row) => row.concepto === 'ingreso' && row.saleId).map((row) => Number(row.saleId)));
     const collectedVerified = paymentRows.length ? roundMoney(paymentRows.filter((row) => row.concepto === 'ingreso' && row.saleId)
       .reduce((sum, row) => sum + Number(row.saleReceivedAmount ?? (row.salePaymentType === 'direct' ? row.montoPen ?? row.monto : 0)), 0)) : null;
@@ -1626,13 +1661,11 @@ export class AnalyticsService {
         const product = productsById.get(sale.productoId);
         if (!product) continue;
         const saleDate = dateKey(sale.fechaVenta);
-        if (String(product.tipo || '').toLowerCase() !== 'accesorios') {
-          if (saleDate && saleDate <= periodEnd) soldByEnd.add(product.id);
-          continue;
-        }
+        const isAccessorySale = String(product.tipo || '').toLowerCase() === 'accesorios';
+        if (!isAccessorySale && saleDate && saleDate <= periodEnd) soldByEnd.add(product.id);
         if (!saleDate || saleDate <= periodEnd) continue;
-        const distribution = sale.distribucionStock?.length ? sale.distribucionStock : [{ productoId: sale.productoId, cantidad: sale.cantidad || 1 }];
-        for (const row of distribution) {
+        const distribution = sale.distribucionStock?.length ? sale.distribucionStock : [{ productoId: sale.productoId, cantidad: sale.cantidad || 1, nombre: undefined }];
+        for (const row of distribution.filter((part) => isAccessorySale || (part.nombre && part.productoId !== sale.productoId))) {
           const id = Number(row.productoId);
           accessoryUnitsSoldAfter.set(id, (accessoryUnitsSoldAfter.get(id) || 0) + Number(row.cantidad || 0));
         }
@@ -1749,17 +1782,11 @@ export class AnalyticsService {
 
     const today = businessToday();
     const currentMonth = today.slice(0, 7);
-    const projectionRows = ventas.filter((sale) => selectedIds.has(sale.productoId) && sale.fechaVenta).map((sale) => {
-      const historicalCost = saleCost(sale, productsById);
-      const part = seller ? sellerMetrics(sale, seller, 'venta', historicalCost) : null;
-      if (seller && !part) return null;
-      return { date: String(sale.fechaVenta).slice(0, 10), income: part ? part.income : Number(sale.precioVenta || 0), cost: historicalCost == null ? null : part ? part.cost : historicalCost };
-    }).filter(Boolean) as Array<{ date: string; income: number; cost: number | null }>;
-    const completedMonths = [...new Set(projectionRows.map((row) => row.date.slice(0, 7)).filter((month) => /^\d{4}-\d{2}$/.test(month) && month < currentMonth))].sort().slice(-3);
+    const completedMonths = [...new Set(allSaleRows.map((row) => row.date.slice(0, 7)).filter((month) => /^\d{4}-\d{2}$/.test(month) && month < currentMonth))].sort().slice(-3);
     const projection = completedMonths.length < 3 ? null : (() => {
-      const monthTotals = completedMonths.map((month) => financialTotals(projectionRows.filter((row) => row.date.startsWith(month))));
+      const monthTotals = completedMonths.map((month) => financialTotals(allSaleRows.filter((row) => row.date.startsWith(month))));
       if (monthTotals.some((row) => row.missingCosts)) return null;
-      const currentRows = projectionRows.filter((row) => row.date.startsWith(currentMonth));
+      const currentRows = allSaleRows.filter((row) => row.date.startsWith(currentMonth));
       const currentTotals = financialTotals(currentRows);
       if (currentTotals.missingCosts) return null;
       const day = Number(today.slice(8, 10));
@@ -1799,14 +1826,7 @@ export class AnalyticsService {
     const comparableTo = params.to && params.to > today ? today : params.to;
     const previousRange = params.from && comparableTo && params.from <= comparableTo ? computePreviousRange(params.from, comparableTo) : null;
     const comparison = previousRange ? (() => {
-      const previousSales = ventas.filter((sale) => selectedIds.has(sale.productoId)
-        && String(sale.fechaVenta || '').slice(0, 10) >= previousRange.from
-        && String(sale.fechaVenta || '').slice(0, 10) <= previousRange.to).map((sale) => {
-        const historicalCost = saleCost(sale, productsById);
-        const part = seller ? sellerMetrics(sale, seller, 'venta', historicalCost) : null;
-        if (seller && !part) return null;
-        return { income: part ? part.income : Number(sale.precioVenta || 0), cost: historicalCost == null ? null : part ? part.cost : historicalCost };
-      }).filter(Boolean) as Array<{ income: number; cost: number | null }>;
+      const previousSales = allSaleRows.filter((row) => row.date >= previousRange.from && row.date <= previousRange.to);
       const previousTotals = financialTotals(previousSales);
       const previousPurchases = selectedProducts.filter((product) =>
         dateKey(product.valor?.fechaCompra) >= previousRange.from
@@ -1832,7 +1852,7 @@ export class AnalyticsService {
         cost: totals.cost, grossProfit: totals.grossProfit, margin: totals.margin, markup: totals.markup,
         medianDays: median(days), meanDays: mean(days), profitPerThousand: totals.cost && totals.grossProfit != null ? roundMoney(totals.grossProfit / totals.cost * 1000) : null,
         operatingExpenses: null, operatingResult: null, cashFlow: null,
-        collectedVerified, collectionCoverage: saleRows.length ? roundMoney(coveredSaleIds.size / saleRows.length * 100) : null,
+        collectedVerified, collectionCoverage: fullSaleIds.size ? roundMoney(coveredSaleIds.size / fullSaleIds.size * 100) : null,
         missingCosts: totals.missingCosts, missingPurchaseCosts: allPurchaseMissing, missingInventoryCosts: inventoryMissing,
         expenseStatus: 'Los gastos existentes no separan de forma verificable negocio y gastos personales.',
         cashStatus: 'Los registros de cobros y pagos no cubren todas las operaciones.',

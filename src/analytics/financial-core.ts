@@ -1,5 +1,6 @@
 import { Producto } from '../producto/producto.entity';
 import { Venta } from '../venta/venta.entity';
+import { desgloseVentaConAccesorios } from '../venta/reparto-venta-equipo';
 
 const money = (value: unknown) => Number(value ?? 0);
 export const roundMoney = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
@@ -14,6 +15,12 @@ export function productCost(product: Producto | null | undefined): number | null
 }
 
 export function saleCost(sale: Venta, products: Map<number, Producto>): number | null {
+  if (sale.costoPendiente) return null;
+  const desglose = desgloseVentaConAccesorios(sale);
+  if (desglose.length) {
+    return desglose.some((part) => part.ganancia == null) ? null
+      : roundMoney(desglose.reduce((total, part) => total + Number(part.costo), money(sale.precioDevuelto)));
+  }
   const product = products.get(Number(sale.productoId)) || sale.producto;
   if (!product) return null;
   if (String(product.tipo).toLowerCase() !== 'accesorios') {

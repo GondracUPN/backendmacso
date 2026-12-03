@@ -31,7 +31,7 @@ import {
 import { VentaPago } from './entities/venta-pago.entity';
 import { PagoLiquidacion } from './entities/pago-liquidacion.entity';
 import { MovimientoFinanciero } from './entities/movimiento-financiero.entity';
-import { MOTIVO_EQUIPO_DANADO, Reembolso } from './entities/reembolso.entity';
+import { esReclamoParcial, MOTIVO_DEVOLUCION_TAX, MOTIVO_EQUIPO_DANADO, Reembolso, TipoReclamo } from './entities/reembolso.entity';
 import { ReembolsoEvento } from './entities/reembolso-evento.entity';
 import { FinanzasLedgerService, toPagoCalc } from './finanzas-ledger.service';
 import {
@@ -780,14 +780,17 @@ export class FinanzasService {
         );
       const yaDevuelto = await manager.getRepository(Reembolso).findOne({where:{productoId:producto.id,estado:'recibido',tipoReclamo:'no_llego'}});
       if (yaDevuelto) throw new BadRequestException('Esta compra ya tiene un reembolso recibido.');
-      const parcial = dto.tipoReclamo === 'dano_parcial' || dto.motivo === MOTIVO_EQUIPO_DANADO;
-      const motivos = parcial ? [MOTIVO_EQUIPO_DANADO] : ['No llegó a Eshopex.', 'Llegó algo distinto al producto comprado.'];
+      const tipo: TipoReclamo = dto.tipoReclamo === 'devolucion_tax' || dto.motivo === MOTIVO_DEVOLUCION_TAX ? 'devolucion_tax'
+        : dto.tipoReclamo === 'dano_parcial' || dto.motivo === MOTIVO_EQUIPO_DANADO ? 'dano_parcial' : 'no_llego';
+      const parcial = esReclamoParcial(tipo);
+      const motivos = tipo === 'devolucion_tax' ? [MOTIVO_DEVOLUCION_TAX] : tipo === 'dano_parcial' ? [MOTIVO_EQUIPO_DANADO]
+        : ['No llegó a Eshopex.', 'Llegó algo distinto al producto comprado.'];
       if (!motivos.includes(dto.motivo || ''))
         throw new BadRequestException('Selecciona un motivo de reclamo válido.');
       const valor = producto.valor;
       if (!valor || valor.monedaCompra !== 'USD' || toCents(valor.valorProducto) <= 0)
         throw new BadRequestException('La compra debe tener su importe original registrado en USD.');
-      if (!parcial && dto.saldoClientePen != null)
+      if (tipo !== 'dano_parcial' && dto.saldoClientePen != null)
         throw new BadRequestException('El saldo parcial al cliente solo aplica a equipos dañados.');
       const montoParcial = toCents(dto.montoReclamado ?? 0);
       if (parcial && (!(montoParcial > 0) || montoParcial > toCents(valor.valorProducto)))
@@ -809,7 +812,7 @@ export class FinanzasService {
         repo.create({
           productoId: producto.id,
           estado: 'reclamo_abierto',
-          tipoReclamo: parcial ? 'dano_parcial' : 'no_llego',
+          tipoReclamo: tipo,
           saldoClientePen: parcial && dto.saldoClientePen != null ? Number(dto.saldoClientePen).toFixed(2) : null,
           creadoPor: userId,
           moneda,
@@ -963,6 +966,8 @@ export class FinanzasService {
             throw new BadRequestException(
               'Indica la cuenta o tarjeta donde llegó el reembolso.',
             );
+          if (r.tipoReclamo === 'devolucion_tax' && cuenta.tipo !== 'tarjeta_credito')
+            throw new BadRequestException('La devolución de taxes solo puede llegar a una tarjeta de crédito.');
           if (cuenta.tipo === 'tarjeta_credito') {
             // Crédito en la tarjeta: reduce su deuda en Gastos, no es un depósito bancario.
             if (!cuenta.legacyCodigo)
@@ -1062,7 +1067,7 @@ export class FinanzasService {
             break;
         }
         await repo.save(r);
-        const parcial = r.tipoReclamo === 'dano_parcial';
+        const parcial = esReclamoParcial(r.tipoReclamo);
         if (!parcial && r.estado==='recibido' && dto.tipo==='recibido') {
           await this.saldos?.actualizarSaldoPorReclamo(r.productoId,userId,manager);
         }
@@ -1431,7 +1436,7 @@ export function reembolsoCalc(r: Reembolso) {
     recibidoCents: eventos
       .filter((e) => e.tipo === 'recibido')
       .reduce((acc, e) => acc + toCents(e.montoPen), 0),
-    parcial: r.tipoReclamo === 'dano_parcial',
+    parcial: esReclamoParcial(r.tipoReclamo),
   };
 }
 

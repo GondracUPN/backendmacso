@@ -19,7 +19,7 @@ import {
 import { Venta } from '../venta/venta.entity';
 import { ajustarStockAccesoriosDeEquipo } from '../venta/stock-restore';
 import { VentaPago } from './entities/venta-pago.entity';
-import { Reembolso } from './entities/reembolso.entity';
+import { Reembolso, SQL_TIPOS_RECLAMO_PARCIAL } from './entities/reembolso.entity';
 import {
   CuentaFinanciera,
   TIPOS_DISPONIBLES,
@@ -700,8 +700,8 @@ export class SaldosClientesService {
     const r = await m.getRepository(Reembolso).createQueryBuilder('r')
       .where('r.productoId=:productoId', { productoId })
       .andWhere("r.estado NOT IN ('anulado','rechazado','perdida_definitiva')")
-      // La devolución parcial por daño no cancela la venta ni convierte sus pagos.
-      .andWhere("r.tipoReclamo <> 'dano_parcial'")
+      // La devolución parcial (daño o taxes) no cancela la venta ni convierte sus pagos.
+      .andWhere(`r.tipoReclamo NOT IN (${SQL_TIPOS_RECLAMO_PARCIAL})`)
       .orderBy('r.id', 'DESC').setLock('pessimistic_write').getOne();
     if (!r) return false;
     const [pago] = await m.query(`SELECT max(p.fecha_pago)::text fecha FROM venta_pagos p

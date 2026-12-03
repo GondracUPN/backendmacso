@@ -251,10 +251,13 @@ suite('Sistema financiero (integración PostgreSQL)', () => {
     expect(await stockLibre(pencil.id)).toBe(0);
     expect(await stockLibre(cable.id)).toBe(2);
     const desglose = await ventas.resultadoVenta(venta);
-    expect(desglose).toMatchObject({ desgloseAccesorios: [
+    const reparto = { desgloseAccesorios: [
       { productoId: equipo.id, ingreso: 1980.2, costo: 1000, ganancia: 980.2 },
       { productoId: pencil.id, ingreso: 19.8, costo: 10, ganancia: 9.8 },
-    ] });
+    ] };
+    expect(desglose).toMatchObject(reparto);
+    const [ventaEnGanancias] = await ventas.findAll({ productoId: equipo.id });
+    expect(ventaEnGanancias).toMatchObject({ id: venta.id, ...reparto });
     expect(await ventas.getAccessorySalesSummary(pencil.id)).toMatchObject({
       unidadesVendidas: 1, unidadesDisponibles: 0, ventaBruta: 19.8, gananciaNeta: 9.8,
       ventas: [{ id: venta.id, equipoId: equipo.id, cantidad: 1, ventaBruta: 19.8, costo: 10, gananciaNeta: 9.8 }],

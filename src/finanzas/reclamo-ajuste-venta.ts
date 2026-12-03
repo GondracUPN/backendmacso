@@ -1,5 +1,5 @@
 import { EntityManager } from 'typeorm';
-import { Reembolso } from './entities/reembolso.entity';
+import { esReclamoParcial, Reembolso, SQL_TIPOS_RECLAMO_PARCIAL } from './entities/reembolso.entity';
 import { fromCents, toCents } from './finanzas-calc';
 
 /** Tipo de cambio general cuando el equipo aún no tiene venta. */
@@ -26,7 +26,7 @@ export const tcReclamoParcial = (venta?: VentaTc | null) =>
  * y lo que devuelvo al cliente baja el ingreso (precioDevuelto). Así la ganancia de la venta queda real.
  */
 export async function aplicarReclamoParcialAVenta(m: EntityManager, r: Reembolso, venta: VentaTc) {
-  if (r.tipoReclamo !== 'dano_parcial' || r.estado === 'anulado' || r.reversionReclamo?.ajusteVenta) return false;
+  if (!esReclamoParcial(r.tipoReclamo) || r.estado === 'anulado' || r.reversionReclamo?.ajusteVenta) return false;
   const tc = tcReclamoParcial(venta);
   const costoCents = Math.round(toCents(r.montoReclamado) * tc);
   const precioCents = toCents(r.saldoClientePen ?? 0);
@@ -63,13 +63,13 @@ export async function revertirAjusteReclamoParcial(m: EntityManager, r: Reembols
 /** Venta registrada después de un reclamo parcial: el reembolso baja su costo al TC de esa venta. */
 export async function aplicarReclamosParcialesPendientes(m: EntityManager, productoId: number, venta: VentaTc) {
   const pendientes = await m.query(
-    `SELECT id FROM reembolsos WHERE producto_id=$1 AND tipo_reclamo='dano_parcial' AND estado<>'anulado' LIMIT 1`,
+    `SELECT id FROM reembolsos WHERE producto_id=$1 AND tipo_reclamo IN (${SQL_TIPOS_RECLAMO_PARCIAL}) AND estado<>'anulado' LIMIT 1`,
     [productoId],
   );
   if (!Array.isArray(pendientes) || !pendientes.length) return 0;
   const reclamos = await m.getRepository(Reembolso).createQueryBuilder('r')
     .where('r.productoId=:productoId', { productoId })
-    .andWhere("r.tipoReclamo='dano_parcial'")
+    .andWhere(`r.tipoReclamo IN (${SQL_TIPOS_RECLAMO_PARCIAL})`)
     .andWhere("r.estado<>'anulado'")
     .orderBy('r.id', 'ASC').setLock('pessimistic_write').getMany();
   let aplicados = 0;

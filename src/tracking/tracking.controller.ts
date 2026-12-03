@@ -199,6 +199,81 @@ const parseEshopexCargaTable = (html: string, account: string): EshopexCargaRow[
       });
     }
   }
+  // La tabla gvMerc esta paginada (10 guias por pagina) y solo recibimos la
+  // primera pagina. La misma respuesta trae, en los modales "Detalle" de la
+  // vista movil, TODAS las guias como pares etiqueta/valor; las agregamos para
+  // no perder paquetes que caen en paginas 2..N.
+  const seen = new Set(items.map((item) => item.guia));
+  for (const row of parseEshopexCargaDetailModals(html, account)) {
+    if (seen.has(row.guia)) continue;
+    seen.add(row.guia);
+    items.push(row);
+  }
+  return items;
+};
+
+const ESHOPEX_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// "7/1/2026 12:00:00 AM" -> "Jul/01/2026" (mismo formato que la tabla paginada).
+const normalizeEshopexDetailDate = (value: string) => {
+  const match = String(value || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (!match) return value;
+  const month = ESHOPEX_MONTHS[Number(match[1]) - 1];
+  if (!month) return value;
+  return `${month}/${match[2].padStart(2, '0')}/${match[3]}`;
+};
+
+const normalizeEshopexDetailValor = (value: string) => {
+  const raw = String(value || '').trim();
+  const num = Number(raw.replace(/[$,\s]/g, ''));
+  return raw && Number.isFinite(num) ? `$${num.toFixed(2)}` : raw;
+};
+
+const parseEshopexCargaDetailModals = (html: string, account: string): EshopexCargaRow[] => {
+  const items: EshopexCargaRow[] = [];
+  let current: Record<string, string> | null = null;
+  const flush = () => {
+    if (!current) return;
+    const guia = current.guia || '';
+    if (guia.replace(/\D+/g, '').length >= 6) {
+      items.push({
+        guia,
+        estado: current.estado || '',
+        tienda: current.tienda || '',
+        descripcion: current.descripcion || '',
+        peso: current.peso || '',
+        valor: normalizeEshopexDetailValor(current.valor || ''),
+        fechaRecepcion: normalizeEshopexDetailDate(current.fechaRecepcion || ''),
+        factura: current.factura || '',
+        fotos: [],
+        account,
+      });
+    }
+    current = null;
+  };
+  const pairRe = /<td[^>]*>([^<]*)<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/gi;
+  let match;
+  while ((match = pairRe.exec(html)) !== null) {
+    const label = normalizeCell(match[1] || '');
+    const value = normalizeCell(match[2] || '');
+    if (/^No\.\s*de\s*Gu/i.test(label)) {
+      flush();
+      current = { guia: value };
+      continue;
+    }
+    if (!current) continue;
+    if (/^Estado$/i.test(label)) current.estado = value;
+    else if (/^Tienda$/i.test(label)) current.tienda = value;
+    else if (/^Descripci/i.test(label)) current.descripcion = value;
+    else if (/^Peso/i.test(label)) current.peso = value;
+    else if (/^Valor/i.test(label)) current.valor = value;
+    else if (/^Fecha\s*Recepci/i.test(label)) current.fechaRecepcion = value;
+    else if (/^Factura$/i.test(label)) {
+      current.factura = value;
+      flush();
+    }
+  }
+  flush();
   return items;
 };
 

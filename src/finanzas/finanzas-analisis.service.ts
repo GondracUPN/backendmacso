@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { TIPOS_DISPONIBLES } from './entities/cuenta-financiera.entity';
+import { esReclamoParcial } from './entities/reembolso.entity';
 import {
   bucketAntiguedad,
   CuentaCalc,
@@ -413,7 +414,7 @@ export class FinanzasAnalisisService {
           reclamadoCents: aPen(r.montoReclamado),
           aprobadoCents: r.montoAprobado != null ? aPen(r.montoAprobado) : null,
           recibidoCents: toCents(r.recibidoPen),
-          parcial: r.tipoReclamo === 'dano_parcial',
+          parcial: esReclamoParcial(r.tipoReclamo),
         }),
       };
     });
@@ -1111,7 +1112,7 @@ export class FinanzasAnalisisService {
   ) {
     const enReclamo = new Set(
       reembolsos
-        .filter(({ r }) => !ESTADOS_REEMBOLSO_CERRADOS.includes(r.estado) && r.tipoReclamo !== 'dano_parcial')
+        .filter(({ r }) => !ESTADOS_REEMBOLSO_CERRADOS.includes(r.estado) && !esReclamoParcial(r.tipoReclamo))
         .map(({ r }) => Number(r.productoId)),
     );
     const rows: any[] = await this.dataSource.query(

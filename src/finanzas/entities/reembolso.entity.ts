@@ -23,10 +23,19 @@ export const ESTADOS_REEMBOLSO = [
   'anulado',
 ] as const;
 export type EstadoReembolso = (typeof ESTADOS_REEMBOLSO)[number];
-/** no_llego: devolución total (cierra el producto). dano_parcial: devolución chica por equipo dañado. */
-export const TIPOS_RECLAMO = ['no_llego', 'dano_parcial'] as const;
+/**
+ * no_llego: devolución total (cierra el producto). dano_parcial: devolución chica por equipo dañado.
+ * devolucion_tax: devolución de taxes (por defecto el 7% incluido en el total: total − total/1.07); parcial y sin saldo al cliente.
+ */
+export const TIPOS_RECLAMO = ['no_llego', 'dano_parcial', 'devolucion_tax'] as const;
 export type TipoReclamo = (typeof TIPOS_RECLAMO)[number];
+/** Reclamos que solo devuelven parte del dinero: no cierran el producto ni cancelan la venta. */
+export const TIPOS_RECLAMO_PARCIAL: readonly TipoReclamo[] = ['dano_parcial', 'devolucion_tax'];
+export const esReclamoParcial = (tipo?: string | null) => TIPOS_RECLAMO_PARCIAL.includes(tipo as TipoReclamo);
+/** Fragmento SQL con los tipos parciales, para filtros IN / NOT IN. */
+export const SQL_TIPOS_RECLAMO_PARCIAL = TIPOS_RECLAMO_PARCIAL.map((t) => `'${t}'`).join(',');
 export const MOTIVO_EQUIPO_DANADO = 'Equipo dañado.';
+export const MOTIVO_DEVOLUCION_TAX = 'Devolución de taxes.';
 
 @Entity('reembolsos')
 @Check('chk_reembolso_estado', `estado IN (${ESTADOS_REEMBOLSO.map(e => `'${e}'`).join(',')})`)

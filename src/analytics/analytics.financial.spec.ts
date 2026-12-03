@@ -79,4 +79,30 @@ describe('financialDashboard', () => {
     expect(result.summary.grossProfit).toBeNull();
     expect(result.summary.missingCosts).toBe(1);
   });
+
+  it('imputa accesorios vendidos con equipos a su categoría y al stock a la fecha de cierre', async () => {
+    const equipo = product(10, '2026-01-02', 1000, { vendedor: 'Ambos' });
+    const cable = product(20, '2026-01-03', 200, { tipo: 'accesorios', vendedor: 'Ambos', stockInicial: 2, stockActual: 1 });
+    const venta = {
+      id: 30, productoId: equipo.id, producto: equipo, vendedor: 'ambos',
+      fechaVenta: '2026-02-10', cantidad: 1, precioVenta: 1650, ganancia: 550,
+      distribucionStock: [
+        { productoId: equipo.id, cantidad: 1, costoUnitario: 1000 },
+        { productoId: cable.id, nombre: 'Cable USB-C', cantidad: 1, costoUnitario: 100 },
+      ],
+    } as Venta;
+    jest.spyOn(service as any, 'getAnalyticsUniverseCached').mockResolvedValue({ productos: [equipo, cable], ventas: [venta] });
+
+    const all = await service.financialDashboard({ from: '2026-02-01', to: '2026-02-28' });
+    expect(all.summary).toMatchObject({ income: 1650, cost: 1100, grossProfit: 550 });
+    expect(all.categories.find((row) => row.category === 'accesorios')).toMatchObject({ sold: 1, income: 150, cost: 100, grossProfit: 50 });
+    expect(all.categories.find((row) => row.category === 'macbook')).toMatchObject({ sold: 1, income: 1500, cost: 1000, grossProfit: 500 });
+    expect(all.sales).toContainEqual(expect.objectContaining({ id: venta.id, productoId: cable.id, name: 'Cable USB-C', profit: 50 }));
+
+    const filtered = await service.financialDashboard({ tipo: 'accesorios', vendedor: 'Gonzalo' });
+    expect(filtered.summary).toMatchObject({ income: 75, cost: 50, grossProfit: 25 });
+    expect(filtered.sales).toHaveLength(1);
+    const historical = await service.financialDashboard({ tipo: 'accesorios', to: '2026-01-31' });
+    expect(historical.summary).toMatchObject({ inventoryCapital: 100, inventoryCapitalAtEnd: 200 });
+  });
 });
