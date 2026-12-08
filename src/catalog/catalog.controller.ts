@@ -1,11 +1,14 @@
 import {
   Body,
+  BadRequestException,
   Controller,
   Delete,
   Get,
+  ForbiddenException,
   Param,
   ParseIntPipe,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { CatalogService } from './catalog.service';
@@ -28,8 +31,14 @@ export class CatalogController {
   }
 
   @Get('expense-concepts')
-  expenseConcepts(@CurrentUser() user: JwtUserPayload) {
-    return this.svc.listExpenseConcepts(user?.userId);
+  expenseConcepts(@CurrentUser() user: JwtUserPayload, @Query('userId') rawUserId?: string) {
+    if (rawUserId === undefined) return this.svc.listExpenseConcepts(user.userId);
+    const userId = Number(rawUserId);
+    if (!/^\d+$/.test(rawUserId) || !Number.isSafeInteger(userId) || userId < 1 || userId > 2147483647) {
+      throw new BadRequestException('Cuenta inválida.');
+    }
+    if (userId !== user.userId && user.role !== 'admin') throw new ForbiddenException('No autorizado.');
+    return this.svc.listExpenseConcepts(userId);
   }
 
   @Get()
@@ -43,10 +52,14 @@ export class CatalogController {
     return this.svc.createProductOption(dto);
   }
 
-  @Roles('admin')
   @Post('expense-concepts')
   createExpenseConcept(@Body() dto: any, @CurrentUser() user: JwtUserPayload) {
     return this.svc.createExpenseConcept(dto, user.userId);
+  }
+
+  @Delete('expense-concepts/:id')
+  disableExpenseConcept(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: JwtUserPayload) {
+    return this.svc.disableExpenseConcept(id, user.userId);
   }
 
   @Roles('admin')

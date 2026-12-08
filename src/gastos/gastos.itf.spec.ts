@@ -63,6 +63,15 @@ describe('ITF en ingresos', () => {
     expect(repo.manager.transaction).toHaveBeenCalledTimes(1);
   });
 
+  it('conserva el concepto anterior al editar un movimiento que ya lo tenía', async () => {
+    const { service, repo } = makeService();
+    const gasto = { id: 4, userId: 7, concepto: 'concepto_anterior', metodoPago: 'debito', moneda: 'PEN', monto: '20.00' };
+    repo.findOne.mockResolvedValue(gasto);
+    await expect(service.update(7, 'user', 4, { concepto: 'concepto_anterior', monto: 21 })).resolves.toMatchObject({
+      concepto: 'concepto_anterior', monto: '21.00',
+    });
+  });
+
   it('elimina el ingreso y su ITF en la misma transacción', async () => {
     const { service, repo } = makeService();
     const ingreso = { id: 1, userId: 7, concepto: 'ingreso', metodoPago: 'debito', moneda: 'PEN', monto: '5000.00' };

@@ -15,6 +15,7 @@ import { GastosService } from './gastos.service';
 import { VentaService } from '../venta/venta.service';
 import { CreateGastoDto } from './dto/create-gasto.dto';
 import { UpdateGastoDto } from './dto/update-gasto.dto';
+import { CreateDevolucionPrestamoDto, CreatePrestamoClienteDto, UpdatePrestamoPersonaDto } from './dto/prestamo-cliente.dto';
 import { UpsertGastoBudgetDto } from './dto/upsert-gasto-budget.dto';
 import { UpsertBolsaInvestmentDto } from './dto/upsert-bolsa-investment.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -79,6 +80,48 @@ export class GastosController {
     await this.svc.findOneAuth(user.userId, user.role, id);
     const saved = await this.ventaService.updateSaleIncomePayment(id, body);
     return (await this.ventaService.describirDeudasCliente([saved]))[0];
+  }
+
+  @Post('prestamos-cliente')
+  createPrestamoCliente(
+    @CurrentUser() user: JwtUserPayload,
+    @Body() dto: CreatePrestamoClienteDto,
+    @Query('userId') userId?: string,
+  ) {
+    return this.svc.createPrestamoCliente(user.userId, user.role, dto, userId ? Number(userId) : undefined);
+  }
+
+  @Post('prestamos-cliente/:id/devoluciones')
+  addDevolucionPrestamo(
+    @CurrentUser() user: JwtUserPayload,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateDevolucionPrestamoDto,
+  ) {
+    return this.svc.addDevolucionPrestamo(user.userId, user.role, id, dto);
+  }
+
+  @Patch('prestamos-cliente/:id/persona')
+  updatePrestamoPersona(
+    @CurrentUser() user: JwtUserPayload,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdatePrestamoPersonaDto,
+  ) {
+    return this.svc.updatePrestamoPersona(user.userId, user.role, id, dto.persona);
+  }
+
+  @Patch('prestamos-cliente/:id/archivar')
+  archivePrestamoCliente(@CurrentUser() user: JwtUserPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.archivePrestamoCliente(user.userId, user.role, id);
+  }
+
+  @Delete('prestamos-cliente/devoluciones/:id')
+  removeDevolucionPrestamo(@CurrentUser() user: JwtUserPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.removeDevolucionPrestamo(user.userId, user.role, id);
+  }
+
+  @Delete('prestamos-cliente/:id')
+  removePrestamoCliente(@CurrentUser() user: JwtUserPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.removePrestamoCliente(user.userId, user.role, id);
   }
 
   @Post('bolsa-registro')

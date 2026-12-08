@@ -32,6 +32,11 @@ export class CreateGastoDto {
   @IsNotEmpty()
   concepto: string; // comida | gusto | ingreso | pago_tarjeta | inversion | pago_envios | ...
 
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  prestamoPersona?: string;
+
   // Requerido si concepto es "compras cuotas"/"cuotas"
   @ValidateIf((o) => {
     const c = String(o.concepto || '').toLowerCase();

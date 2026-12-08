@@ -14,7 +14,7 @@ import { ProductoDetalle } from './producto-detalle.entity';
 import { ProductoValor } from './producto-valor.entity';
 import { CreateProductoDto } from './dto/create-producto.dto';
 import { CreateProductoLoteDto } from './dto/create-producto-lote.dto';
-import { UpdateProductoDto } from './dto/update-producto.dto';
+import { CotizarEnvioProductoDto, UpdateProductoDto } from './dto/update-producto.dto';
 import { Tracking, EstadoTracking } from '../tracking/tracking.entity';
 import { Venta } from '../venta/venta.entity';
 import { PersonalEshopex } from './personal-eshopex.entity';
@@ -619,12 +619,19 @@ export class ProductoService {
       throw new NotFoundException(`Producto con id ${id} no encontrado`);
     }
     const cambiaTipoStock = dto.tipo !== undefined && isAccessoryStock(dto.tipo) !== isAccessoryStock(producto.tipo);
-    if (!this.referenceTransaction && this.productoRepo.manager && (isAccessoryStock(producto.tipo) || cambiaTipoStock)) {
-      return this.productoRepo.manager.transaction(async (manager) => {
-        await lockAccessoryTopology(manager, true);
+    const tocaAccesorios = isAccessoryStock(producto.tipo) || cambiaTipoStock;
+    const grupoParaActualizar = dto.valor ? producto.envioGrupoId : null;
+    if (!this.referenceTransaction && this.productoRepo.manager && (tocaAccesorios || grupoParaActualizar)) {
+      const updated = await this.productoRepo.manager.transaction(async (manager) => {
+        if (tocaAccesorios) await lockAccessoryTopology(manager, true);
+        if (grupoParaActualizar) {
+          await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`producto-envio:${grupoParaActualizar}`]);
+        }
         await manager.query('SELECT id FROM producto WHERE id = $1 FOR UPDATE', [id]);
         return this.conManager(manager).update(id, dto);
       });
+      if (grupoParaActualizar) await this.invalidateListCache();
+      return updated;
     }
     if (cambiaTipoStock) await liberarAccesoriosAlRetirarProducto(this.productoRepo.manager, producto);
     if (dto.empaqueAccesorio != null && !isAccessoryStock(dto.tipo ?? producto.tipo)) {
@@ -647,8 +654,13 @@ export class ProductoService {
       );
     }
 
-    const originalPeso = Number(producto.valor?.peso || 0);
-    const originalDec = Number(producto.valor?.valorDec || 0);
+    const pesoCambia = dto.valor?.peso !== undefined && Number(dto.valor.peso) !== Number(producto.valor?.peso || 0);
+    const sincronizarPeso = pesoCambia || (dto.recalcularEnvio === true && dto.valor?.peso !== undefined);
+    const decCambia = dto.valor?.valorDec !== undefined && Number(dto.valor.valorDec) !== Number(producto.valor?.valorDec || 0);
+    const fechaCambia = dto.valor?.fechaCompra !== undefined
+      && this.getFechaCompraIso(dto.valor.fechaCompra) !== this.getFechaCompraIso(producto.valor?.fechaCompra);
+    const precioCambia = dto.valor?.valorProducto !== undefined && Number(dto.valor.valorProducto) !== Number(producto.valor?.valorProducto || 0);
+    const recalcularDesdeTarifa = sincronizarPeso || decCambia || fechaCambia;
     let envioGrupoId: string | null = producto.envioGrupoId ?? null;
     const oldEnvioGrupo = producto.envioGrupoId || null;
     if ((dto as any).vincularCon) {
@@ -667,6 +679,9 @@ export class ProductoService {
     const manualCostoEnvioProrrateado = dto.valor?.costoEnvioProrrateado !== undefined
       ? Number(dto.valor.costoEnvioProrrateado)
       : undefined;
+    if (envioGrupoId && sincronizarPeso && Number(dto.valor?.peso) <= 0) {
+      throw new BadRequestException('Peso inválido para sincronizar en grupo');
+    }
 
     // 2) Actualizar campos principales si vienen
     if (dto.tipo !== undefined) producto.tipo = dto.tipo;
@@ -768,37 +783,25 @@ export class ProductoService {
       v.valorSoles = v.monedaCompra === 'PEN'
         ? Number(Number(v.valorProducto).toFixed(2))
         : Number((v.valorProducto * purchaseRate).toFixed(2));
-      v.costoEnvio = manualCostoEnvio !== undefined
-        ? manualCostoEnvio
-        : this.getCostoEnvio(v.peso, v.valorDec, v.fechaCompra);
+      v.costoEnvio = manualCostoEnvio ?? (recalcularDesdeTarifa || v.costoEnvio == null
+        ? this.getCostoEnvio(v.peso, v.valorDec, v.fechaCompra)
+        : Number(v.costoEnvio));
       v.costoTotal = Number((v.valorSoles + v.costoEnvio).toFixed(2));
 
       await this.valorRepo.save(v);
     }
 
     // Si está en grupo y se modificó peso o valorDec, sincroniza a todos
-    if (envioGrupoId && dto.valor && ((dto.valor.peso !== undefined && Number(dto.valor.peso) !== originalPeso) || (dto.valor.valorDec !== undefined && Number(dto.valor.valorDec) !== originalDec))) {
-      const pesoRefNum =
-        dto.valor.peso !== undefined ? Number(dto.valor.peso) : undefined;
-      const decRefNum =
-        dto.valor.valorDec !== undefined ? Number(dto.valor.valorDec) : undefined;
-      if (pesoRefNum !== undefined && (!Number.isFinite(pesoRefNum) || pesoRefNum <= 0)) {
-        throw new BadRequestException('Peso inválido para sincronizar en grupo');
-      }
-      if (decRefNum !== undefined && !Number.isFinite(decRefNum)) {
-        throw new BadRequestException('Valor DEC inválido para sincronizar en grupo');
-      }
-
+    if (envioGrupoId && dto.valor && (sincronizarPeso || decCambia)) {
       const peers = await this.productoRepo.find({
         where: { envioGrupoId },
         relations: ['valor'],
       });
       for (const peer of peers) {
         if (!peer.valor) continue;
-        if (pesoRefNum !== undefined) peer.valor.peso = pesoRefNum;
-        if (decRefNum !== undefined) peer.valor.valorDec = decRefNum;
-        peer.valor.valorSoles = Number((Number(peer.valor.valorProducto) * 3.7).toFixed(2));
-        peer.valor.costoEnvio = this.getCostoEnvio(
+        if (sincronizarPeso) peer.valor.peso = Number(dto.valor.peso);
+        if (decCambia) peer.valor.valorDec = Number(dto.valor.valorDec);
+        peer.valor.costoEnvio = (peer.id === id ? manualCostoEnvio : undefined) ?? this.getCostoEnvio(
           Number(peer.valor.peso),
           Number(peer.valor.valorDec),
           peer.valor.fechaCompra,
@@ -811,17 +814,19 @@ export class ProductoService {
 
     // Metadata-only accessory edits must not recalculate saved lot costs.
     if (!isAccessoryStock(producto.tipo) || dto.valor || justLinkedToGroup || (dto as any).desvincularEnvio) {
+      if (producto.envioGrupoId && recalcularDesdeTarifa) {
+        await this.recalcEnvioGrupo(producto.envioGrupoId, undefined, undefined, true);
+      }
       if (producto.envioGrupoId && manualCostoEnvioProrrateado !== undefined && producto.valor) {
         producto.valor.costoEnvioProrrateado = manualCostoEnvioProrrateado;
         producto.valor.costoTotalProrrateado = Number(
           (Number(producto.valor.valorSoles || 0) + manualCostoEnvioProrrateado).toFixed(2),
         );
         await this.valorRepo.save(producto.valor);
-      } else if (producto.envioGrupoId && manualCostoEnvio === undefined) {
+      } else if (producto.envioGrupoId && manualCostoEnvio === undefined && !recalcularDesdeTarifa && (precioCambia || justLinkedToGroup)) {
         await this.recalcEnvioGrupo(producto.envioGrupoId);
-      } else if (producto.envioGrupoId && manualCostoEnvio !== undefined) {
-        // Conserva la edición manual del envío base. El prorrateado actual solo
-        // cambia cuando se envía explícitamente costoEnvioProrrateado.
+      } else if (producto.envioGrupoId) {
+        // Sin cambios que afecten el reparto, conserva el costo prorrateado guardado.
       } else if (oldEnvioGrupo) {
         await this.recalcEnvioGrupo(oldEnvioGrupo);
         if (producto.valor) {
@@ -848,6 +853,28 @@ export class ProductoService {
     });
     await this.invalidateListCache();
     return this.applyProrrateadoView(updated);
+  }
+
+  async cotizarEnvio(id: number, dto: CotizarEnvioProductoDto) {
+    const producto = await this.productoRepo.findOne({ where: { id }, relations: ['valor'] });
+    if (!producto?.valor) throw new NotFoundException(`Producto con id ${id} no encontrado`);
+    const costoEnvio = this.getCostoEnvio(dto.peso, dto.valorDec, dto.fechaCompra);
+    if (!producto.envioGrupoId) return { costoEnvio, costoEnvioProrrateado: costoEnvio };
+
+    const siblings = await this.productoRepo.find({ where: { envioGrupoId: producto.envioGrupoId }, relations: ['valor'], order: { id: 'ASC' } });
+    const pesoCambia = Number(producto.valor.peso) !== dto.peso;
+    const decCambia = Number(producto.valor.valorDec) !== dto.valorDec;
+    const group = siblings.filter((item) => item.valor).map((item) => {
+      const valor = { ...item.valor };
+      if (item.id === id) Object.assign(valor, dto);
+      if (pesoCambia) valor.peso = dto.peso;
+      if (decCambia) valor.valorDec = dto.valorDec;
+      return { ...item, valor };
+    });
+    const position = group.findIndex((item) => item.id === id);
+    if (position < 0 || group.length === 1) return { costoEnvio, costoEnvioProrrateado: costoEnvio };
+    const shares = this.repartirCostoEnvio(group, this.getCostoEnvioGrupo(group));
+    return { costoEnvio, costoEnvioProrrateado: shares[position] };
   }
 
   /**
@@ -927,7 +954,7 @@ export class ProductoService {
 
 
   private getCostoEnvio(peso: number, valorDec: number, fechaCompra?: Date | string | null): number {
-    const tarifaFinal = this.getTransporteConDescuento(peso, fechaCompra);
+    const tarifaFinal = this.getTransporteConDescuento(Number(peso), fechaCompra);
     const honorarios = this.getHonorarios(valorDec, fechaCompra);
     const seguro = this.getSeguro(valorDec);
     return Number((tarifaFinal + honorarios + seguro).toFixed(2));
@@ -1087,7 +1114,26 @@ export class ProductoService {
     return envioGrupoId;
   }
 
-  async recalcEnvioGrupo(envioGrupoId: string, costoLogistica?: number, manager?: EntityManager) {
+  private getCostoEnvioGrupo(productos: Producto[]) {
+    const { peso, fechaCompra } = productos[0].valor!;
+    const valorDec = productos.reduce((max, producto) => Math.max(max, Number(producto.valor?.valorDec || 0)), 0);
+    return this.getCostoEnvio(peso, valorDec, fechaCompra);
+  }
+
+  private repartirCostoEnvio(productos: Producto[], total: number) {
+    const totalPrecio = productos.reduce((sum, p) => sum + Number(p.valor?.valorProducto || 0), 0);
+    const totalUnits = productos.reduce((sum, p) => sum + Number(p.stockInicial || 1), 0);
+    let acumulado = 0;
+    return productos.map((producto, index) => {
+      if (index === productos.length - 1) return Number((total - acumulado).toFixed(2));
+      const factor = totalPrecio ? Number(producto.valor?.valorProducto || 0) / totalPrecio : Number(producto.stockInicial || 1) / totalUnits;
+      const share = Number((total * factor).toFixed(2));
+      acumulado += share;
+      return share;
+    });
+  }
+
+  async recalcEnvioGrupo(envioGrupoId: string, costoLogistica?: number, manager?: EntityManager, recalcularDesdeTarifa = false) {
     // Dentro de una transacción se recalcula con sus repositorios para revertirse junto con ella.
     const productoRepo = manager ? manager.getRepository(Producto) : this.productoRepo;
     const valorRepo = manager ? manager.getRepository(ProductoValor) : this.valorRepo;
@@ -1112,38 +1158,20 @@ export class ProductoService {
       return;
     }
 
-    const pesoRef = Number(conValor[0].valor?.peso ?? 0);
-    const valorDecBase = conValor.reduce(
-      (max, p) => Math.max(max, Number(p.valor?.valorDec ?? 0)),
-      0,
-    );
-
-    // Costo de envío total usando fórmula normal con peso y valorDec base (como producto individual)
-    const fechaCompraRef = conValor[0].valor?.fechaCompra ?? null;
-    const totalEnvio = costoLogistica ?? (envioGrupoId.startsWith('acc-') ? conValor.reduce((sum, p) => sum + Number(p.valor?.costoEnvioProrrateado ?? p.valor?.costoEnvio ?? 0), 0) : this.getCostoEnvio(pesoRef, valorDecBase, fechaCompraRef));
-
-    const totalPrecio = conValor.reduce((sum, p) => sum + Number(p.valor?.valorProducto ?? 0), 0);
-    if (!totalPrecio && costoLogistica === undefined) return;
-    const totalUnits = conValor.reduce((sum, p) => sum + Number(p.stockInicial || 1), 0);
-
-    // Asignación proporcional por valorProducto asegurando suma exacta
-    let acumulado = 0;
+    const costoGuardado = envioGrupoId.startsWith('acc-') && !recalcularDesdeTarifa
+      ? conValor.reduce((sum, p) => sum + Number(p.valor?.costoEnvioProrrateado ?? p.valor?.costoEnvio ?? 0), 0)
+      : undefined;
+    const totalEnvio = costoLogistica ?? costoGuardado ?? this.getCostoEnvioGrupo(conValor);
+    if (!conValor.some((p) => Number(p.valor?.valorProducto)) && costoLogistica === undefined && !recalcularDesdeTarifa) return;
+    const shares = this.repartirCostoEnvio(conValor, totalEnvio);
     for (const [idx, p] of conValor.entries()) {
       const v = p.valor!;
-      // Accessories keep the conversion already stored at purchase.
-      if (!isAccessoryStock(p.tipo)) v.valorSoles = Number((Number(v.valorProducto) * 3.7).toFixed(2));
-
-      const factor = totalPrecio ? Number(v.valorProducto ?? 0) / totalPrecio : Number(p.stockInicial || 1) / totalUnits;
-      let asignado = Number((totalEnvio * factor).toFixed(2));
-      // Último elemento recibe el residual para cuadrar la suma
-      if (idx === conValor.length - 1) {
-        asignado = Number((totalEnvio - acumulado).toFixed(2));
-      } else {
-        acumulado += asignado;
+      if (!isAccessoryStock(p.tipo) && v.valorSoles == null) {
+        v.valorSoles = Number((Number(v.valorProducto) * (v.monedaCompra === 'PEN' ? 1 : 3.7)).toFixed(2));
       }
-      v.costoEnvioProrrateado = asignado;
+      v.costoEnvioProrrateado = shares[idx];
       const baseSoles = Number(v.valorSoles ?? 0);
-      v.costoTotalProrrateado = Number((baseSoles + asignado).toFixed(2));
+      v.costoTotalProrrateado = Number((baseSoles + shares[idx]).toFixed(2));
       await valorRepo.save(v);
     }
   }

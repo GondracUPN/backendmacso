@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { CatalogItem } from './catalog-item.entity';
 
 const normalizeValue = (value: string) =>
@@ -36,11 +36,10 @@ export class CatalogService {
     });
   }
 
-  /** Conceptos compartidos (sin dueño) más los creados por el usuario; los de otros usuarios no se ven. */
-  listExpenseConcepts(userId?: number | null) {
-    const owners = userId ? [{ ownerUserId: IsNull() }, { ownerUserId: userId }] : [{ ownerUserId: IsNull() }];
+  async listExpenseConcepts(userId?: number | null) {
+    if (!userId) return [];
     return this.repo.find({
-      where: owners.map((owner) => ({ kind: 'expense_concept' as const, active: true, ...owner })),
+      where: { kind: 'expense_concept', active: true, ownerUserId: userId },
       order: { label: 'ASC', id: 'ASC' },
     });
   }
@@ -84,9 +83,10 @@ export class CatalogService {
   async createExpenseConcept(dto: any, userId: number) {
     const label = String(dto?.label || '').trim();
     const value = normalizeValue(dto?.value || label);
-    const appliesDebit = Boolean(dto?.appliesDebit);
-    const appliesCredit = Boolean(dto?.appliesCredit);
+    const appliesDebit = dto?.appliesDebit === true;
+    const appliesCredit = dto?.appliesCredit === true;
     if (!label || !value) throw new BadRequestException('Ingresa el concepto.');
+    if (label.length > 140 || value.length > 140) throw new BadRequestException('El concepto debe tener como máximo 140 caracteres.');
     if (!appliesDebit && !appliesCredit) {
       throw new BadRequestException('Selecciona debito, credito o ambos.');
     }
@@ -107,17 +107,22 @@ export class CatalogService {
     return this.repo.save(item);
   }
 
-  /** userId es el dueño del gasto: solo valen sus conceptos y los compartidos. */
+  /** userId es el dueño del gasto. */
   async isExpenseConceptAllowed(concept: string, method: 'debito' | 'credito', userId?: number | null) {
     const value = normalizeValue(concept);
-    if (!value) return false;
-    const items = await this.repo.find({
-      where: [
-        { kind: 'expense_concept', value, active: true, ownerUserId: IsNull() },
-        ...(userId ? [{ kind: 'expense_concept' as const, value, active: true, ownerUserId: userId }] : []),
-      ],
+    if (!value || !userId) return false;
+    const item = await this.repo.findOne({
+      where: { kind: 'expense_concept', value, active: true, ownerUserId: userId,
+        ...(method === 'debito' ? { appliesDebit: true } : { appliesCredit: true }) },
     });
-    return items.some((item) => (method === 'debito' ? item.appliesDebit : item.appliesCredit));
+    return Boolean(item);
+  }
+
+  async disableExpenseConcept(id: number, userId: number) {
+    const item = await this.repo.findOne({ where: { id, kind: 'expense_concept', ownerUserId: userId } });
+    if (!item) throw new NotFoundException('Concepto no encontrado.');
+    item.active = false;
+    return this.repo.save(item);
   }
 
   async disable(id: number, userId?: number | null) {

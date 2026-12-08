@@ -127,6 +127,18 @@ export class Gasto {
   @Column({ name: 'producto_vinculado_id', type: 'int', nullable: true })
   productoVinculadoId?: number | null;
 
+  // Préstamo a cliente (concepto 'prestamo_cliente'): nombre de la persona a quien se prestó.
+  @Column({ name: 'prestamo_persona', type: 'varchar', length: 80, nullable: true })
+  prestamoPersona?: string | null;
+
+  // Devolución de préstamo (concepto 'devolucion_prestamo'): id del gasto 'prestamo_cliente'.
+  @Index()
+  @Column({ name: 'prestamo_id', type: 'int', nullable: true })
+  prestamoId?: number | null;
+
+  @Column({ name: 'prestamo_archivado_at', type: 'timestamptz', nullable: true })
+  prestamoArchivadoAt?: Date | null;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 }

@@ -24,6 +24,7 @@ import { Producto } from '../producto/producto.entity';
 import { ProductoDetalle } from '../producto/producto-detalle.entity';
 import { ProductoValor } from '../producto/producto-valor.entity';
 import { Gasto } from '../gastos/entities/gasto.entity';
+import { DEVOLUCION_PRESTAMO_CONCEPT, PRESTAMO_CLIENTE_CONCEPTS } from '../gastos/prestamo-cliente';
 import {
   CuentaFinanciera,
   TIPOS_DISPONIBLES,
@@ -739,7 +740,8 @@ export class FinanzasService {
       .getRepository(Gasto)
       .createQueryBuilder('g')
       .where('g.clasificacionFinanciera IS NULL')
-      .andWhere(`g.concepto <> 'ingreso'`)
+      .andWhere('g.concepto NOT IN (:...excludedConcepts)', { excludedConcepts: ['ingreso', DEVOLUCION_PRESTAMO_CONCEPT] })
+      .andWhere("(g.metodoPago <> 'debito' OR LOWER(TRIM(g.concepto)) NOT IN (:...loanConcepts))", { loanConcepts: PRESTAMO_CLIENTE_CONCEPTS })
       .andWhere('g.saleId IS NULL')
       .orderBy('g.fecha', 'DESC')
       .addOrderBy('g.id', 'DESC');

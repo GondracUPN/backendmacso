@@ -4,7 +4,7 @@ import { Controller, Post, Get, Patch, Param, Body, Delete, HttpException, HttpS
 import { ProductoService } from './producto.service';
 import { CreateProductoDto } from './dto/create-producto.dto';
 import { CreateProductoLoteDto } from './dto/create-producto-lote.dto';
-import { UpdateProductoDto } from './dto/update-producto.dto';
+import { CotizarEnvioProductoDto, UpdateProductoDto } from './dto/update-producto.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -114,6 +114,12 @@ export class ProductoController {
   @Patch(':id/despacho-casillero/anular')
   anularDespachoCasillero(@Param('id') id: string) {
     return this.productoService.anularDespachoCasillero(+id);
+  }
+
+  @Roles('admin')
+  @Get(':id/cotizar-envio')
+  cotizarEnvio(@Param('id') id: string, @Query() dto: CotizarEnvioProductoDto) {
+    return this.productoService.cotizarEnvio(+id, dto);
   }
 
   // Editar producto (sin auth para flujo Servicios)

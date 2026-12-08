@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { debitBalanceSign, isPrestamoClienteConcept } from '../gastos/prestamo-cliente';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { TIPOS_DISPONIBLES } from './entities/cuenta-financiera.entity';
@@ -379,7 +380,7 @@ export class FinanzasAnalisisService {
     > = {};
     let sinClasificar = { cantidad: 0, monto: 0 };
     for (const g of gastosPeriodo) {
-      if (esCobroAutomatico(g) || g.concepto === 'ingreso') continue;
+      if (esCobroAutomatico(g) || g.concepto === 'ingreso' || (g.metodoPago === 'debito' && isPrestamoClienteConcept(g.concepto))) continue;
       const cents = gastoPenCents(g);
       if (!g.clasificacion) {
         sinClasificar = {
@@ -521,6 +522,15 @@ export class FinanzasAnalisisService {
           cuentaId,
           cents: -cents,
           categoria: 'pago_tarjeta',
+          ref: `g${g.id}`,
+        });
+      } else if (isPrestamoClienteConcept(g.concepto)) {
+        // Movimiento de capital: mueve caja pero no es gasto ni ingreso.
+        flujos.push({
+          fecha: g.fecha,
+          cuentaId,
+          cents: debitBalanceSign(g.concepto) * cents,
+          categoria: 'prestamo_cliente',
           ref: `g${g.id}`,
         });
       } else if (g.concepto === 'ingreso') {
@@ -1068,7 +1078,7 @@ export class FinanzasAnalisisService {
       const cents = toCents(g.total);
       add(
         cuentaPorLegacy(g.tarjeta),
-        g.concepto === 'ingreso' ? cents : -cents,
+        debitBalanceSign(g.concepto) * cents,
       );
     }
     const movs: any[] = await this.dataSource.query(`

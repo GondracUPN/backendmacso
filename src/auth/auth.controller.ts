@@ -11,6 +11,7 @@ import {
   JwtUserPayload,
 } from './decorators/current-user.decorator';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UpdateExpenseAnalysisDto } from './dto/update-expense-analysis.dto';
 
 @Controller('auth')
 export class AuthController {
@@ -42,6 +43,20 @@ export class AuthController {
   @Get('me')
   me(@CurrentUser() user: JwtUserPayload) {
     return user;
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('user')
+  @Get('me/expense-analysis')
+  getExpenseAnalysis(@CurrentUser() user: JwtUserPayload) {
+    return this.svc.getExpenseAnalysis(user.userId);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('user')
+  @Patch('me/expense-analysis')
+  updateExpenseAnalysis(@CurrentUser() user: JwtUserPayload, @Body() dto: UpdateExpenseAnalysisDto) {
+    return this.svc.updateExpenseAnalysis(user.userId, dto);
   }
 
   // ADMIN: actualizar rol o password

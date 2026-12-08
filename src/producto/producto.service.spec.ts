@@ -1,7 +1,10 @@
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { ProductoService, normalizeResumenYear, purchaseYearOf } from './producto.service';
+import { CotizarEnvioProductoDto, UpdateProductoDto } from './dto/update-producto.dto';
 import { Producto } from './producto.entity';
 import { ProductoDetalle } from './producto-detalle.entity';
 import { ProductoValor } from './producto-valor.entity';
@@ -217,6 +220,44 @@ describe('ProductoService', () => {
       costoEnvioProrrateado: 75,
       costoTotalProrrateado: 445,
     }));
+  });
+
+  it('acepta el peso real por separado y recalcula el envío aunque ya tuviera ese peso', async () => {
+    const dto = plainToInstance(UpdateProductoDto, { valor: { peso: 2 }, recalcularEnvio: true });
+    expect(await validate(dto, { whitelist: true, forbidNonWhitelisted: true })).toEqual([]);
+    const producto = { id: 50, tipo: 'iphone', estado: 'usado', tracking: [], valor: {
+      valorProducto: '100.00', valorSoles: '370.00', peso: '2.00', valorDec: '20.00', fechaCompra: '2026-08-01',
+      costoEnvio: '40.00', costoEnvioProrrateado: '40.00', monedaCompra: 'USD',
+    } };
+    productoRepo.findOne.mockResolvedValue(producto);
+    productoRepo.findOneOrFail.mockResolvedValue(producto);
+    productoRepo.save.mockImplementation(async (value) => value);
+    valorRepo.save.mockImplementation(async (value) => value);
+
+    const updated = await service.update(50, dto);
+    expect(updated.valor).toMatchObject({ peso: 2, costoEnvio: 92.07, costoEnvioProrrateado: 92.07, costoTotal: 462.07 });
+  });
+
+  it.each(['grp-1', 'acc-1'])('cotiza y actualiza el reparto del peso para el grupo %s', async (envioGrupoId) => {
+    const dto = plainToInstance(CotizarEnvioProductoDto, { peso: '2', valorProducto: '100', valorDec: '20', fechaCompra: '2026-08-01' }, { enableImplicitConversion: true });
+    expect(await validate(dto, { whitelist: true, forbidNonWhitelisted: true })).toEqual([]);
+    const group = [100, 300].map((valorProducto, index) => ({
+      id: 50 + index, envioGrupoId, tipo: envioGrupoId.startsWith('acc-') ? 'accesorios' : 'iphone', estado: 'usado', tracking: [], valor: {
+        valorProducto, valorSoles: valorProducto * 4, peso: '1.00', valorDec: '20.00', fechaCompra: '2026-08-01',
+        costoEnvio: '40.00', costoEnvioProrrateado: '20.00', monedaCompra: 'USD',
+      },
+    }));
+    productoRepo.findOne.mockResolvedValue(group[0]);
+    productoRepo.findOneOrFail.mockImplementation(async () => ({ ...group[0] }));
+    productoRepo.find.mockResolvedValue(group);
+    productoRepo.save.mockImplementation(async (value) => value);
+    valorRepo.save.mockImplementation(async (value) => value);
+
+    await expect(service.cotizarEnvio(50, dto)).resolves.toEqual({ costoEnvio: 92.07, costoEnvioProrrateado: 23.02 });
+    expect(valorRepo.save).not.toHaveBeenCalled();
+    const saved = await service.update(50, { valor: { peso: 2 } });
+    expect(group.map(({ valor }) => [valor.peso, valor.valorSoles, valor.costoEnvioProrrateado])).toEqual([[2, 400, 23.02], [2, 1200, 69.05]]);
+    expect(saved.valor).toMatchObject({ costoEnvio: 23.02, costoTotal: 423.02 });
   });
 
   it('crea accesorios en inventario con stock por unidades y tracking inicial', async () => {
