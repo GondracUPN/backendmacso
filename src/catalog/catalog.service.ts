@@ -36,17 +36,18 @@ export class CatalogService {
     });
   }
 
-  listExpenseConcepts() {
+  async listExpenseConcepts(userId?: number | null) {
+    if (!userId) return [];
     return this.repo.find({
-      where: { kind: 'expense_concept', active: true },
+      where: { kind: 'expense_concept', active: true, ownerUserId: userId },
       order: { label: 'ASC', id: 'ASC' },
     });
   }
 
-  async listAll() {
+  async listAll(userId?: number | null) {
     const [productOptions, expenseConcepts] = await Promise.all([
       this.listProductOptions(),
-      this.listExpenseConcepts(),
+      this.listExpenseConcepts(userId),
     ]);
     return { productOptions, expenseConcepts };
   }
@@ -79,12 +80,13 @@ export class CatalogService {
     return this.repo.save(item);
   }
 
-  async createExpenseConcept(dto: any) {
+  async createExpenseConcept(dto: any, userId: number) {
     const label = String(dto?.label || '').trim();
     const value = normalizeValue(dto?.value || label);
-    const appliesDebit = Boolean(dto?.appliesDebit);
-    const appliesCredit = Boolean(dto?.appliesCredit);
+    const appliesDebit = dto?.appliesDebit === true;
+    const appliesCredit = dto?.appliesCredit === true;
     if (!label || !value) throw new BadRequestException('Ingresa el concepto.');
+    if (label.length > 140 || value.length > 140) throw new BadRequestException('El concepto debe tener como máximo 140 caracteres.');
     if (!appliesDebit && !appliesCredit) {
       throw new BadRequestException('Selecciona debito, credito o ambos.');
     }
@@ -96,6 +98,7 @@ export class CatalogService {
       appliesDebit,
       appliesCredit,
       active: true,
+      ownerUserId: userId,
       metadata: {
         defaultCurrency: dto?.defaultCurrency === 'USD' ? 'USD' : 'PEN',
         category: normalizeExpenseCategory(dto?.category),
@@ -104,20 +107,29 @@ export class CatalogService {
     return this.repo.save(item);
   }
 
-  async isExpenseConceptAllowed(concept: string, method: 'debito' | 'credito') {
+  /** userId es el dueño del gasto. */
+  async isExpenseConceptAllowed(concept: string, method: 'debito' | 'credito', userId?: number | null) {
     const value = normalizeValue(concept);
-    if (!value) return false;
+    if (!value || !userId) return false;
     const item = await this.repo.findOne({
-      where: { kind: 'expense_concept', value, active: true },
+      where: { kind: 'expense_concept', value, active: true, ownerUserId: userId,
+        ...(method === 'debito' ? { appliesDebit: true } : { appliesCredit: true }) },
     });
-    if (!item) return false;
-    return method === 'debito' ? item.appliesDebit : item.appliesCredit;
+    return Boolean(item);
   }
 
-  async disable(id: number) {
+  async disableExpenseConcept(id: number, userId: number) {
+    const item = await this.repo.findOne({ where: { id, kind: 'expense_concept', ownerUserId: userId } });
+    if (!item) throw new NotFoundException('Concepto no encontrado.');
+    item.active = false;
+    return this.repo.save(item);
+  }
+
+  async disable(id: number, userId?: number | null) {
     // Solo opciones y conceptos: las filas del catálogo Apple se gestionan desde /apple-catalog.
     const item = await this.repo.findOne({ where: { id, kind: In(['product_option', 'expense_concept']) } });
-    if (!item) throw new NotFoundException('Item no encontrado.');
+    // Un concepto privado de otro usuario se trata como inexistente.
+    if (!item || (item.ownerUserId != null && item.ownerUserId !== userId)) throw new NotFoundException('Item no encontrado.');
     item.active = false;
     return this.repo.save(item);
   }

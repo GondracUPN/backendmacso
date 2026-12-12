@@ -8,6 +8,7 @@ import {
   IsPositive,
   IsString,
   MaxLength,
+  Matches,
   Min,
   ValidateIf,
   IsBoolean,
@@ -30,6 +31,11 @@ export class CreateGastoDto {
   @MaxLength(140)
   @IsNotEmpty()
   concepto: string; // comida | gusto | ingreso | pago_tarjeta | inversion | pago_envios | ...
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  prestamoPersona?: string;
 
   // Requerido si concepto es "compras cuotas"/"cuotas"
   @ValidateIf((o) => {
@@ -62,6 +68,10 @@ export class CreateGastoDto {
 
   @IsIn(['debito', 'credito'])
   metodoPago: 'debito' | 'credito';
+
+  @IsOptional()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  cicloOverride?: string;
 
   // Tarjeta usada si metodoPago === 'credito'
   @ValidateIf((o) => o.metodoPago === 'credito')

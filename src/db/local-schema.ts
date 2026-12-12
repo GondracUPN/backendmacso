@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { restoreLegacyAdminExpenseConcepts } from '../catalog/legacy-expense-concepts';
 import { ensureSaldosClientesProtections } from './saldos-clientes-schema';
 /** Desarrollo local usa synchronize contra BD de pruebas. Producción nunca sincroniza. */
 export function shouldSynchronizeLocalDatabase(
@@ -11,7 +12,7 @@ export function shouldSynchronizeLocalDatabase(
     flag == null || flag.trim() === '' || flag.trim().toLowerCase() === 'true'
   );
 }
-/** Después de synchronize: añade únicamente protecciones SQL no expresables como entidades. */
+/** Después de synchronize: añade protecciones SQL y conserva los datos históricos de prueba. */
 export async function prepareLocalDatabase(
   dataSource: DataSource,
 ): Promise<void> {
@@ -29,6 +30,7 @@ export async function prepareLocalDatabase(
       schema + ':local-schema',
     ]);
     await ensureSaldosClientesProtections(q);
+    await restoreLegacyAdminExpenseConcepts(q);
     await q.commitTransaction();
   } catch (error) {
     if (q.isTransactionActive) await q.rollbackTransaction();

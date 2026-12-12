@@ -1,8 +1,9 @@
 import { addMonth } from '../schedules/month-date';
+import { LOAN_PAYMENT_CONCEPT } from '../schedules/loan-payment';
 ﻿import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConflictException } from '@nestjs/common';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { Gasto } from './entities/gasto.entity';
 import { GastoBudget } from './entities/gasto-budget.entity';
 import { BolsaInvestment } from './entities/bolsa-investment.entity';
@@ -14,6 +15,11 @@ import { Role } from '../auth/entities/user.entity';
 import { ScheduledCharge } from '../schedules/scheduled-charge.entity';
 import { CatalogService } from '../catalog/catalog.service';
 import { validarVinculos } from '../finanzas/finanzas-vinculos';
+import { CreateDevolucionPrestamoDto, CreatePrestamoClienteDto } from './dto/prestamo-cliente.dto';
+import { CrearDeudaManualDto, PagoDeudaManualDto } from './dto/deuda-manual.dto';
+import { DEUDA_MANUAL } from './deuda-manual';
+import { DEVOLUCION_PRESTAMO_CONCEPT, PRESTAMO_BANCOS, PRESTAMO_CLIENTE_CONCEPT, PRESTAMO_CLIENTE_CONCEPTS, isPrestamoClienteConcept, isPrestamoClientePrincipal, toMoneyCents } from './prestamo-cliente';
+import { User } from '../auth/entities/user.entity';
 
 function normConcept(con?: string) {
   const raw = String(con || '').trim().toLowerCase();
@@ -112,23 +118,27 @@ export class GastosService {
     await repo.save(itf);
   }
 
-  private async isConceptAllowed(concepto: string, metodoPago: 'debito' | 'credito') {
+  private async isConceptAllowed(concepto: string, metodoPago: 'debito' | 'credito', userId: number) {
     const allowedDeb = new Set(['comida', 'gusto', 'ingreso', 'itf', 'pago_tarjeta', 'retiro_agente', 'gastos_recurrentes', 'transporte', 'pago_envios', 'cashback', 'bolsa']);
-    const allowedCred = new Set(['comida', 'gusto', 'inversion', 'pago_envios', 'deuda_cuotas', 'gastos_recurrentes', 'desgravamen', 'transporte', 'reinicio', 'cashback']);
+    const allowedCred = new Set(['comida', 'gusto', 'inversion', 'pago_envios', 'deuda_cuotas', 'gastos_recurrentes', 'desgravamen', 'intereses', 'transporte', 'reinicio', 'cashback']);
     if (metodoPago === 'debito' && allowedDeb.has(concepto)) return true;
     if (metodoPago === 'credito' && allowedCred.has(concepto)) return true;
-    return this.catalogService.isExpenseConceptAllowed(concepto, metodoPago);
+    return this.catalogService.isExpenseConceptAllowed(concepto, metodoPago, userId);
   }
 
   private addMonth(dateStr: string, anchorDay?: number): string { return addMonth(dateStr, anchorDay); }
 
   async create(userId: number, dto: CreateGastoDto) {
-    const concepto = normConcept(dto.concepto);
     const metodoPago: 'debito' | 'credito' = dto.metodoPago === 'credito' ? 'credito' : 'debito';
+    const isLoan = metodoPago === 'debito' && isPrestamoClientePrincipal(dto.concepto);
+    const concepto = isLoan ? PRESTAMO_CLIENTE_CONCEPT : normConcept(dto.concepto);
+    if (concepto === DEUDA_MANUAL) throw new BadRequestException('Registra las deudas desde D.Extra.');
+    const prestamoPersona = isLoan ? this.requirePrestamoPersona(dto.prestamoPersona) : null;
     // Si es crédito, forzamos USD (los consumos de tarjeta se guardan en USD)
     const moneda: 'PEN' | 'USD' = dto.moneda === 'USD' ? 'USD' : 'PEN';
+    if (isLoan) this.assertPrestamoGenerico(moneda, dto.tarjeta);
 
-    if (!(await this.isConceptAllowed(concepto, metodoPago))) {
+    if (!isLoan && !(await this.isConceptAllowed(concepto, metodoPago, userId))) {
       throw new BadRequestException(`Concepto no permitido para ${metodoPago}`);
     }
 
@@ -145,7 +155,7 @@ export class GastosService {
 
     if (concepto !== 'gastos_recurrentes' && !dto.allowDuplicate) {
       const sameDayRows = await this.repo.find({
-        where: { userId, fecha: dto.fecha, concepto, metodoPago, moneda },
+        where: { userId, fecha: dto.fecha, concepto: isLoan ? In(PRESTAMO_CLIENTE_CONCEPTS) : concepto, metodoPago, moneda },
         order: { id: 'DESC' },
       });
       const card = String(dto.tarjeta || '');
@@ -166,13 +176,16 @@ export class GastosService {
       }
     }
 
-    await validarVinculos(this.repo.manager, dto);
+    // Los préstamos descartan vínculos; no se validan.
+    if (!isLoan) await validarVinculos(this.repo.manager, dto);
     const gasto = this.repo.create({
       userId,
       concepto,
-      clasificacionFinanciera: dto.clasificacionFinanciera ?? null,
-      ventaVinculadaId: dto.ventaVinculadaId ?? null,
-      productoVinculadoId: dto.productoVinculadoId ?? null,
+      prestamoPersona,
+      // Un préstamo es movimiento de capital: nunca costo de venta ni vinculado a una venta/producto.
+      clasificacionFinanciera: isLoan ? null : dto.clasificacionFinanciera ?? null,
+      ventaVinculadaId: isLoan ? null : dto.ventaVinculadaId ?? null,
+      productoVinculadoId: isLoan ? null : dto.productoVinculadoId ?? null,
       // detalleGusto eliminado: se usa notas
       cuotasMeses: concepto === 'deuda_cuotas' ? (dto.cuotasMeses ?? null) : null,
       moneda,
@@ -181,8 +194,9 @@ export class GastosService {
       destinatario500: cantidad500 ? dto.destinatario500 : null,
       fecha: dto.fecha,
       metodoPago,
+      cicloOverride: metodoPago === 'credito' ? (dto.cicloOverride ?? null) : null,
       // Guardamos la "tarjeta" para ambos métodos (débito=banco, crédito=tarjeta)
-      tarjeta: dto.tarjeta ?? null,
+      tarjeta: isLoan ? String(dto.tarjeta).trim().toLowerCase() : dto.tarjeta ?? null,
       // si es pago a tarjeta hecho desde DÉBITO: destino a quien se paga
       tarjetaPago: metodoPago === 'debito' && concepto === 'pago_tarjeta' ? (dto.tarjetaPago ?? null) : null,
       notas: notas ?? null,
@@ -424,16 +438,268 @@ export class GastosService {
     return this.repo.save(g);
   }
 
+  // ——— Préstamos a clientes (movimientos de capital; ver prestamo-cliente.ts) ———
+  private resolveDebitOwner(userId: number, role: Role, targetUserId?: number) {
+    return role === 'admin' && targetUserId && targetUserId > 0 && Number.isInteger(targetUserId) ? targetUserId : userId;
+  }
+
+  async createDeudaManual(userId: number, role: Role, dto: CrearDeudaManualDto, targetUserId?: number) {
+    this.assertValidDate(dto.fecha);
+    const owner = this.resolveDebitOwner(userId, role, targetUserId);
+    const totalCentavos = toMoneyCents(dto.monto);
+    if (!Number.isSafeInteger(totalCentavos) || totalCentavos < 1) throw new BadRequestException('Ingresa un monto válido.');
+    if (owner !== userId && !(await this.repo.manager.getRepository(User).existsBy({ id: owner }))) {
+      throw new NotFoundException('Usuario destino no encontrado.');
+    }
+    return this.repo.save(this.repo.create({
+      userId: owner, concepto: DEUDA_MANUAL, metodoPago: 'debito', moneda: dto.moneda, fecha: dto.fecha,
+      monto: '0.00', montoPen: '0.00', deudaManual: { totalCentavos, pagos: [] },
+    }));
+  }
+
+  async addPagoDeudaManual(userId: number, role: Role, id: number, dto: PagoDeudaManualDto) {
+    this.assertValidDate(dto.fecha);
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
+      if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      if (dto.fecha < String(row.fecha).slice(0, 10)) throw new BadRequestException('El pago no puede ser anterior a la deuda.');
+      const centavos = toMoneyCents(dto.monto);
+      const pagado = row.deudaManual.pagos.reduce((sum, pago) => sum + pago.centavos, 0);
+      if (!Number.isSafeInteger(centavos) || centavos < 1 || centavos > row.deudaManual.totalCentavos - pagado) {
+        throw new BadRequestException('El pago debe ser mayor a cero y no superar la deuda pendiente.');
+      }
+      row.deudaManual.pagos.push({ centavos, fecha: dto.fecha });
+      return repo.save(row);
+    });
+  }
+
+  async removePagoDeudaManual(userId: number, role: Role, id: number, index: number) {
+    if (!Number.isInteger(index) || index < 0) throw new BadRequestException('Índice de pago inválido.');
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
+      if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      if (index >= row.deudaManual.pagos.length) throw new NotFoundException('Pago no encontrado.');
+      row.deudaManual.pagos.splice(index, 1);
+      return repo.save(row);
+    });
+  }
+
+  async removeDeudaManual(userId: number, role: Role, id: number) {
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
+      if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      await repo.remove(row);
+      return { ok: true };
+    });
+  }
+
+  private assertValidDate(fecha: string) {
+    const d = new Date(`${fecha}T00:00:00Z`);
+    if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== fecha) {
+      throw new BadRequestException('La fecha no es válida.');
+    }
+  }
+
+  /** Mismas reglas que POST /gastos/prestamos-cliente: soles y un banco de la lista. */
+  private assertPrestamoGenerico(moneda: string, tarjeta?: string | null) {
+    if (moneda !== 'PEN') throw new BadRequestException('La moneda de los préstamos debe ser soles (PEN).');
+    const banco = String(tarjeta || '').trim().toLowerCase();
+    if (!(PRESTAMO_BANCOS as readonly string[]).includes(banco)) {
+      throw new BadRequestException(`Elige el banco del préstamo: ${PRESTAMO_BANCOS.join(', ')}.`);
+    }
+  }
+
+  private async assertPrestamoOwnerExists(ownerId: number) {
+    const owner = await this.repo.manager.getRepository(User).findOne({ where: { id: ownerId }, select: { id: true } });
+    if (!owner) throw new BadRequestException('El usuario destino no existe.');
+  }
+
+  private requirePrestamoPersona(value?: string) {
+    const name = String(value || '').trim();
+    if (!name || name.length > 80) throw new BadRequestException('Indica el nombre de la persona (máximo 80 caracteres).');
+    return name;
+  }
+
+  async updatePrestamoPersona(userId: number, role: Role, id: number, value: string) {
+    const loan = await this.findOneAuth(userId, role, id);
+    if (loan.metodoPago !== 'debito' || loan.saleId || loan.scheduledChargeId || !isPrestamoClientePrincipal(loan.concepto)) {
+      throw new NotFoundException('Préstamo no encontrado');
+    }
+    const prestamoPersona = this.requirePrestamoPersona(value);
+    const result = await this.repo.update({ id, concepto: loan.concepto, userId: loan.userId }, { prestamoPersona });
+    if (!result.affected) throw new NotFoundException('Préstamo no encontrado');
+    return { id, prestamoPersona };
+  }
+
+  async createPrestamoCliente(userId: number, role: Role, dto: CreatePrestamoClienteDto, targetUserId?: number) {
+    const persona = this.requirePrestamoPersona(dto.persona);
+    const cents = toMoneyCents(dto.monto);
+    if (!Number.isSafeInteger(cents) || cents < 1) throw new BadRequestException('Ingresa un monto válido.');
+    this.assertValidDate(dto.fecha);
+    const monto = (cents / 100).toFixed(2);
+    const owner = this.resolveDebitOwner(userId, role, targetUserId);
+    if (owner !== userId) await this.assertPrestamoOwnerExists(owner);
+    return this.repo.save(this.repo.create({
+      userId: owner,
+      concepto: PRESTAMO_CLIENTE_CONCEPT,
+      moneda: 'PEN',
+      monto,
+      montoPen: monto,
+      fecha: dto.fecha,
+      metodoPago: 'debito',
+      tarjeta: dto.banco,
+      notas: dto.notas?.trim() || null,
+      prestamoPersona: persona,
+    }));
+  }
+
+  async addDevolucionPrestamo(userId: number, role: Role, prestamoId: number, dto: CreateDevolucionPrestamoDto) {
+    const cents = toMoneyCents(dto.monto);
+    if (!Number.isSafeInteger(cents) || cents < 1) throw new BadRequestException('Ingresa un monto válido.');
+    this.assertValidDate(dto.fecha);
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const loan = await repo.findOne({ where: { id: prestamoId }, lock: { mode: 'pessimistic_write' } });
+      if (!loan || loan.metodoPago !== 'debito' || loan.saleId || loan.scheduledChargeId || !isPrestamoClientePrincipal(loan.concepto)) {
+        throw new NotFoundException('Préstamo no encontrado');
+      }
+      if (role !== 'admin' && loan.userId !== userId) throw new ForbiddenException('No autorizado');
+      if (loan.fecha && dto.fecha < String(loan.fecha).slice(0, 10)) {
+        throw new BadRequestException('La devolución no puede tener fecha anterior al préstamo.');
+      }
+      const returned = (await repo.find({ where: { prestamoId, concepto: DEVOLUCION_PRESTAMO_CONCEPT } }))
+        .reduce((sum, row) => sum + toMoneyCents(row.monto), 0);
+      const remaining = toMoneyCents(loan.monto) - returned;
+      if (cents > remaining) throw new BadRequestException('La devolución supera el saldo pendiente del préstamo.');
+      const monto = (cents / 100).toFixed(2);
+      const rate = loan.moneda === 'USD' ? Number(loan.tasaUsdPen) || 3.7 : 1;
+      return repo.save(repo.create({
+        userId: loan.userId,
+        concepto: DEVOLUCION_PRESTAMO_CONCEPT,
+        moneda: loan.moneda,
+        monto,
+        montoPen: ((cents / 100) * rate).toFixed(2),
+        tasaUsdPen: loan.moneda === 'USD' ? rate.toFixed(4) : null,
+        fecha: dto.fecha,
+        metodoPago: 'debito',
+        tarjeta: dto.banco,
+        prestamoId,
+        prestamoPersona: loan.prestamoPersona ?? null,
+      }));
+    });
+  }
+
+  async removeDevolucionPrestamo(userId: number, role: Role, id: number) {
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id } });
+      if (!row || row.concepto !== DEVOLUCION_PRESTAMO_CONCEPT || !row.prestamoId) throw new NotFoundException('Devolución no encontrada');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      // Serializa con altas de devoluciones del mismo préstamo.
+      await repo.findOne({ where: { id: row.prestamoId }, lock: { mode: 'pessimistic_write' } });
+      await repo.remove(row);
+      return { ok: true };
+    });
+  }
+
+  async removePrestamoCliente(userId: number, role: Role, id: number) {
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const loan = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!loan || loan.metodoPago !== 'debito' || loan.saleId || loan.scheduledChargeId || !isPrestamoClientePrincipal(loan.concepto)) {
+        throw new NotFoundException('Préstamo no encontrado');
+      }
+      if (role !== 'admin' && loan.userId !== userId) throw new ForbiddenException('No autorizado');
+      const returns = await repo.count({ where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT } });
+      if (returns > 0) throw new BadRequestException('Anula primero las devoluciones registradas de este préstamo.');
+      await repo.remove(loan);
+      return { ok: true };
+    });
+  }
+
+  async archivePrestamoCliente(userId: number, role: Role, id: number) {
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const loan = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!loan || loan.metodoPago !== 'debito' || loan.saleId || loan.scheduledChargeId || !isPrestamoClientePrincipal(loan.concepto)) {
+        throw new NotFoundException('Préstamo no encontrado');
+      }
+      if (role !== 'admin' && loan.userId !== userId) throw new ForbiddenException('No autorizado');
+      if (loan.prestamoArchivadoAt) return { id, prestamoArchivadoAt: loan.prestamoArchivadoAt };
+
+      const prestamoArchivadoAt = new Date();
+      await repo.update({ id }, { prestamoArchivadoAt });
+      return { id, prestamoArchivadoAt };
+    });
+  }
+
   async update(userId: number, role: Role, id: number, dto: UpdateGastoDto) {
-    const g = await this.getOrThrow(id);
+    return this.repo.manager.transaction((manager) => this.updateGasto(manager.getRepository(Gasto), userId, role, id, dto));
+  }
+
+  private async updateGasto(repo: Repository<Gasto>, userId: number, role: Role, id: number, dto: UpdateGastoDto) {
+    const g = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+    if (!g) throw new NotFoundException('Gasto no encontrado');
     if (role !== 'admin' && g.userId !== userId) {
       throw new ForbiddenException('No autorizado');
     }
     if (g.saleId) throw new BadRequestException('Este ingreso está vinculado a una venta. Edítalo desde la venta.');
     if (g.itfIngresoId) throw new BadRequestException('El ITF automático se modifica desde su ingreso.');
+    if (g.deudaManual || normConcept(dto.concepto) === DEUDA_MANUAL) throw new BadRequestException('Gestiona las deudas desde D.Extra.');
+    if (g.concepto === LOAN_PAYMENT_CONCEPT && g.scheduledChargeId) throw new BadRequestException('Esta cuota forma parte del historial del préstamo.');
+    if (g.metodoPago === 'debito' && g.concepto === DEVOLUCION_PRESTAMO_CONCEPT) throw new BadRequestException('Las devoluciones de préstamos se gestionan desde D.Extra.');
     const wasIncome = g.concepto === 'ingreso';
+    const originalConcepto = normConcept(g.concepto);
+    const originalMetodo = g.metodoPago;
+    const wasLoan = g.metodoPago === 'debito' && isPrestamoClientePrincipal(g.concepto);
+    const isLoan = (dto.metodoPago ?? g.metodoPago) === 'debito' && isPrestamoClientePrincipal(dto.concepto ?? g.concepto);
+    const prestamoPersona = isLoan ? this.requirePrestamoPersona(dto.prestamoPersona ?? g.prestamoPersona ?? undefined) : null;
 
-    if (dto.concepto !== undefined) g.concepto = normConcept(dto.concepto);
+    // Dejar de ser préstamo con devoluciones las dejaría huérfanas (siguen sumando al banco y no se pueden anular).
+    if (wasLoan && !isLoan) {
+      const returns = await repo.count({ where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT } });
+      if (returns > 0) {
+        throw new BadRequestException('Anula primero las devoluciones registradas de este préstamo desde D.Extra.');
+      }
+    }
+    if (isLoan && !wasLoan && g.scheduledChargeId) {
+      throw new BadRequestException('Un cargo programado no puede convertirse en préstamo.');
+    }
+    // Solo se exige al convertir o al cambiar moneda/banco: los préstamos antiguos se editan sin bloquearse.
+    if (isLoan && (!wasLoan || (dto.moneda !== undefined && dto.moneda !== g.moneda) || (dto.tarjeta !== undefined && dto.tarjeta !== g.tarjeta))) {
+      this.assertPrestamoGenerico(dto.moneda ?? g.moneda, dto.tarjeta !== undefined ? dto.tarjeta : g.tarjeta);
+    }
+    if (isLoan) {
+      const cents = toMoneyCents(dto.monto ?? g.monto);
+      if (!Number.isSafeInteger(cents) || cents < 1) throw new BadRequestException('Ingresa un monto válido.');
+      if (dto.fecha !== undefined) this.assertValidDate(dto.fecha);
+      if (dto.fecha !== undefined && wasLoan) {
+        const returns = await repo.find({ where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT } });
+        const firstReturn = returns.map((row) => String(row.fecha).slice(0, 10)).sort()[0];
+        if (firstReturn && dto.fecha > firstReturn) {
+          throw new BadRequestException('La fecha del préstamo no puede ser posterior a sus devoluciones.');
+        }
+      }
+      const currency = dto.moneda ?? g.moneda;
+      if (!wasLoan || cents !== toMoneyCents(g.monto) || currency !== g.moneda) {
+        const payments = await repo.find({ where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT } });
+        if (payments.some((payment) => payment.moneda !== currency)) {
+          throw new BadRequestException('La moneda debe coincidir con la de las devoluciones registradas.');
+        }
+        if (payments.reduce((sum, payment) => sum + toMoneyCents(payment.monto), 0) > cents) {
+          throw new BadRequestException('El monto del préstamo no puede ser menor que lo devuelto.');
+        }
+      }
+    }
+
+    if (isLoan) g.concepto = PRESTAMO_CLIENTE_CONCEPT;
+    else if (dto.concepto !== undefined) g.concepto = normConcept(dto.concepto);
     if (dto.detalleGusto !== undefined && dto.notas === undefined) {
       g.notas = dto.detalleGusto ?? null;
     }
@@ -447,13 +713,13 @@ export class GastosService {
       g.moneda = dto.moneda === 'USD' ? ('USD' as any) : ('PEN' as any);
     }
 
-    if (dto.concepto !== undefined || dto.metodoPago !== undefined) {
-      if (!(await this.isConceptAllowed(g.concepto, g.metodoPago))) {
+    if (!isLoan && (normConcept(g.concepto) !== originalConcepto || g.metodoPago !== originalMetodo)) {
+      if (!(await this.isConceptAllowed(g.concepto, g.metodoPago, g.userId))) {
         throw new BadRequestException(`Concepto no permitido para ${g.metodoPago}`);
       }
     }
 
-    if (dto.tarjeta !== undefined) g.tarjeta = dto.tarjeta ?? null;
+    if (dto.tarjeta !== undefined && dto.tarjeta !== g.tarjeta) g.tarjeta = isLoan ? String(dto.tarjeta).trim().toLowerCase() : dto.tarjeta ?? null;
 
     if (g.concepto === 'pago_tarjeta' && g.metodoPago === 'debito') {
       if (dto.tarjetaPago !== undefined) g.tarjetaPago = dto.tarjetaPago ?? null;
@@ -463,7 +729,7 @@ export class GastosService {
 
     if (dto.notas !== undefined) g.notas = dto.notas ?? null;
 
-    await validarVinculos(this.repo.manager, dto);
+    if (!isLoan) await validarVinculos(repo.manager, dto);
     if (dto.clasificacionFinanciera !== undefined) g.clasificacionFinanciera = dto.clasificacionFinanciera || null;
     if (dto.ventaVinculadaId !== undefined) g.ventaVinculadaId = dto.ventaVinculadaId || null;
     if (dto.productoVinculadoId !== undefined) g.productoVinculadoId = dto.productoVinculadoId || null;
@@ -476,6 +742,18 @@ export class GastosService {
     }
     if (dto.montoUsdAplicado !== undefined) {
       g.montoUsdAplicado = Number(dto.montoUsdAplicado).toFixed(2) as any;
+    }
+    if (isLoan) {
+      g.prestamoPersona = prestamoPersona;
+      g.clasificacionFinanciera = null;
+      g.ventaVinculadaId = null;
+      g.productoVinculadoId = null;
+      g.pagoObjetivo = null;
+      g.montoUsdAplicado = null;
+      g.cuotasMeses = null;
+    } else if (wasLoan) {
+      g.prestamoPersona = null;
+      g.prestamoArchivadoAt = null;
     }
 
     // Si el concepto es cashback, forzamos monto negativo
@@ -490,7 +768,7 @@ export class GastosService {
       g.montoPen = (g.moneda === 'USD' ? Number(g.monto) * rate : Number(g.monto)).toFixed(2) as any;
     }
 
-    const nextCantidad500 = dto.cantidad500 !== undefined ? dto.cantidad500 : g.cantidad500;
+    const nextCantidad500 = isLoan ? null : dto.cantidad500 !== undefined ? dto.cantidad500 : g.cantidad500;
     const nextDestinatario500 = dto.destinatario500 !== undefined ? dto.destinatario500 : g.destinatario500;
     g.cantidad500 = this.validateCantidad500(
       g.concepto, g.metodoPago, g.moneda, Number(g.monto),
@@ -498,15 +776,9 @@ export class GastosService {
     );
     g.destinatario500 = g.cantidad500 ? nextDestinatario500 : null;
 
-    if (wasIncome || g.concepto === 'ingreso') {
-      return this.repo.manager.transaction(async (manager) => {
-        const repo = manager.getRepository(Gasto);
-        const saved = await repo.save(g);
-        await this.syncIncomeItf(saved, repo);
-        return saved;
-      });
-    }
-    return this.repo.save(g);
+    const saved = await repo.save(g);
+    if (wasIncome || g.concepto === 'ingreso') await this.syncIncomeItf(saved, repo);
+    return saved;
   }
 
   async remove(userId: number, role: Role, id: number) {
@@ -514,6 +786,9 @@ export class GastosService {
     if (role !== 'admin' && g.userId !== userId) throw new ForbiddenException('No autorizado');
     if (g.saleId) throw new BadRequestException('Este ingreso está vinculado a una venta. Elimina la venta para borrar sus cobros.');
     if (g.itfIngresoId) throw new BadRequestException('El ITF automático se elimina junto con su ingreso.');
+    if (g.deudaManual) throw new BadRequestException('La deuda y sus pagos se registran en D.Extra.');
+    if (g.concepto === LOAN_PAYMENT_CONCEPT && g.scheduledChargeId) throw new BadRequestException('Esta cuota forma parte del historial del préstamo.');
+    if (g.metodoPago === 'debito' && isPrestamoClienteConcept(g.concepto)) throw new BadRequestException('Los préstamos se gestionan desde D.Extra.');
     if (g.concepto === 'gastos_recurrentes' || g.concepto === 'gastos_mensuales') {
       const query = this.schedulesRepo
         .createQueryBuilder('schedule')

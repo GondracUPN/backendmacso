@@ -1,12 +1,13 @@
 import { Injectable, ForbiddenException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { EntityManager, IsNull, Repository } from 'typeorm';
 import { ScheduledCharge } from './scheduled-charge.entity';
 import { CreateScheduledDto } from './dto/create-scheduled.dto';
 import { UpdateScheduledDto } from './dto/update-scheduled.dto';
 import { Gasto } from '../gastos/entities/gasto.entity';
 
 import { addMonth } from './month-date';
+import { LOAN_PAYMENT_CONCEPT } from './loan-payment';
 
 @Injectable()
 export class SchedulesService {
@@ -17,11 +18,13 @@ export class SchedulesService {
 
   create(userId: number, dto: CreateScheduledDto) {
     if (dto.tipo === 'cuotas' && (!Number.isInteger(dto.remaining) || Number(dto.remaining) < 1)) throw new BadRequestException('Indica el número de cuotas pendientes.');
+    const concepto = String(dto.concepto || '').trim().toLowerCase().replace(/\s+/g, '_');
+    if (concepto === LOAN_PAYMENT_CONCEPT) throw new BadRequestException('Configura las cuotas desde Préstamos.');
     const sc = this.repo.create({
       userId,
       metodoPago: dto.metodoPago,
       tipo: dto.tipo,
-      concepto: String(dto.concepto || '').trim().toLowerCase().replace(/\s+/g, '_'),
+      concepto,
       moneda: dto.moneda,
       monto: Number(dto.monto).toFixed(2),
       nextDate: dto.nextDate.slice(0, 10),
@@ -36,7 +39,7 @@ export class SchedulesService {
   }
 
   findAllByUser(userId: number) {
-    return this.repo.find({ where: { userId }, order: { nextDate: 'ASC', id: 'ASC' } });
+    return this.repo.find({ where: { userId, loanKey: IsNull() }, order: { nextDate: 'ASC', id: 'ASC' } });
   }
 
   async update(userId: number, id: number, dto: UpdateScheduledDto, manager?: EntityManager) {
@@ -46,10 +49,12 @@ export class SchedulesService {
     const sc = await repo.findOne({ where: { id } });
     if (!sc) throw new NotFoundException('Programación no encontrada');
     if (sc.userId !== userId) throw new ForbiddenException('No autorizado');
+    const concepto = dto.concepto ? String(dto.concepto).trim().toLowerCase().replace(/\s+/g, '_') : sc.concepto;
+    if (sc.loanKey || concepto === LOAN_PAYMENT_CONCEPT) throw new BadRequestException('Configura las cuotas desde Préstamos.');
     Object.assign(sc, {
       metodoPago: dto.metodoPago ?? sc.metodoPago,
       tipo: dto.tipo ?? sc.tipo,
-      concepto: dto.concepto ? String(dto.concepto).trim().toLowerCase().replace(/\s+/g, '_') : sc.concepto,
+      concepto,
       moneda: dto.moneda ?? sc.moneda,
       monto: dto.monto != null ? Number(dto.monto).toFixed(2) : sc.monto,
       nextDate: dto.nextDate?.slice(0, 10) ?? sc.nextDate,
@@ -68,16 +73,17 @@ export class SchedulesService {
     const sc = await repo.findOne({ where: { id } });
     if (!sc) throw new NotFoundException('Programación no encontrada');
     if (sc.userId !== userId) throw new ForbiddenException('No autorizado');
+    if (sc.loanKey) throw new BadRequestException('Configura las cuotas desde Préstamos.');
     await repo.remove(sc);
     return { ok: true };
   }
 
   async processDue(userId: number, hasta = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' })) {
     return this.repo.manager.transaction(async (manager) => {
-      await manager.query('SELECT id FROM scheduled_charges WHERE user_id = $1 AND active = true ORDER BY id FOR UPDATE', [userId]);
+      await manager.query('SELECT id FROM scheduled_charges WHERE user_id = $1 AND active = true AND loan_key IS NULL ORDER BY id FOR UPDATE', [userId]);
       const repo = manager.getRepository(ScheduledCharge);
       const gastos = manager.getRepository(Gasto);
-      const list = await repo.find({ where: { userId, active: true }, order: { id: 'ASC' } });
+      const list = await repo.find({ where: { userId, active: true, loanKey: IsNull() }, order: { id: 'ASC' } });
       const generated: number[] = [];
       for (const sc of list) {
         // Compatibilidad con programaciones antiguas que guardaban el banco de

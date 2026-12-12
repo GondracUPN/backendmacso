@@ -387,6 +387,7 @@ export type FlujoCalc = {
     | 'gasto'
     | 'pago_tarjeta'
     | 'otros_ingresos'
+    | 'prestamo_cliente'
     | 'transferencia'
     | 'ajuste';
   /** Identificador de la operación; los dos tramos de una transferencia comparten el mismo. */

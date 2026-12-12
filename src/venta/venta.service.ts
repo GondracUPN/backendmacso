@@ -16,6 +16,7 @@ import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, ILike, In, IsNull, Like, Not, Repository } from 'typeorm';
 import { Venta } from './venta.entity';
+import { pedidoCliente } from './pedido-cliente';
 import { VentaAdelanto, VentaAdelantoCuota } from './venta-adelanto.entity';
 import { CreateVentaDto } from './dto/create-venta.dto';
 import { UpdateVentaDto } from './dto/update-venta.dto';
@@ -678,6 +679,27 @@ export class VentaService {
     const savedIncome = await this.gastoRepo.save(income);
     if (savedIncome.saleId) await this.ledger?.sincronizarIngresosVenta(savedIncome.saleId, this.transactionManager);
     return savedIncome;
+  }
+
+  // Metadato de presentación: la deuda del cliente reutiliza el ingreso de efectivo,
+  // pero aún no representa dinero recibido pendiente de depositar.
+  async describirDeudasCliente(rows: Gasto[]) {
+    const ids = [...new Set(rows.filter(row => row.saleId && row.salePaymentType).map(row => row.saleId!))];
+    if (!ids.length) return rows;
+    const ventas = await this.ventaRepo.find({
+      where: { id: In(ids) }, relations: { cliente: true }, loadEagerRelations: false,
+      select: { id: true, clienteId: true, vendedor: true, cliente: { id: true, nombre: true } },
+    });
+    // Nombre del cliente (ficha o pedido "Gonzalo (Jorge)") para mostrar "Deuda J" en D.Extra.
+    const nombres = new Map(ventas.flatMap(v => {
+      const nombre = v.cliente?.nombre || pedidoCliente(v.vendedor)?.nombre || (v.clienteId ? 'Cliente' : null);
+      return nombre ? [[v.id, nombre] as const] : [];
+    }));
+    return rows.map(row => ({
+      ...row,
+      saleClientDebt: row.salePaymentType === 'cash' && nombres.has(row.saleId!),
+      saleClienteNombre: row.saleId ? nombres.get(row.saleId) || null : null,
+    }));
   }
 
   async getSalePayments(id: number) {

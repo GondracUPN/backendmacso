@@ -26,6 +26,9 @@ export class User {
   @Column({ type: 'varchar', length: 16, default: 'user' })
   role: Role;
 
+  @Column({ name: 'show_investment_bolsa', type: 'boolean', default: true, select: false })
+  showInvestmentBolsa: boolean;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 

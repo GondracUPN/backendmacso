@@ -1,3 +1,5 @@
+import { debitBalanceSign, isPrestamoClienteConcept } from '../gastos/prestamo-cliente';
+import { DEUDA_MANUAL } from '../gastos/deuda-manual';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
@@ -367,8 +369,8 @@ export class FinanzasAnalisisService {
              g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.clasificacion_financiera AS clasificacion,
              g.notas, g.sale_id AS "saleId"
         FROM gastos g
-       WHERE g.fecha BETWEEN $1 AND $2`,
-      [f.from, f.to],
+       WHERE g.fecha BETWEEN $1 AND $2 AND g.concepto <> $3`,
+      [f.from, f.to, DEUDA_MANUAL],
     );
     const esCobroAutomatico = (g: any) =>
       g.saleId != null || /^__SALE_|^__REFUND__/.test(String(g.notas || ''));
@@ -378,7 +380,7 @@ export class FinanzasAnalisisService {
     > = {};
     let sinClasificar = { cantidad: 0, monto: 0 };
     for (const g of gastosPeriodo) {
-      if (esCobroAutomatico(g) || g.concepto === 'ingreso') continue;
+      if (esCobroAutomatico(g) || g.concepto === 'ingreso' || (g.metodoPago === 'debito' && isPrestamoClienteConcept(g.concepto))) continue;
       const cents = gastoPenCents(g);
       if (!g.clasificacion) {
         sinClasificar = {
@@ -519,6 +521,15 @@ export class FinanzasAnalisisService {
           cuentaId,
           cents: -cents,
           categoria: 'pago_tarjeta',
+          ref: `g${g.id}`,
+        });
+      } else if (isPrestamoClienteConcept(g.concepto)) {
+        // Movimiento de capital: mueve caja pero no es gasto ni ingreso.
+        flujos.push({
+          fecha: g.fecha,
+          cuentaId,
+          cents: debitBalanceSign(g.concepto) * cents,
+          categoria: 'prestamo_cliente',
           ref: `g${g.id}`,
         });
       } else if (g.concepto === 'ingreso') {
