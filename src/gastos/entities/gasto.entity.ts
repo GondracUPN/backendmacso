@@ -139,6 +139,9 @@ export class Gasto {
   @Column({ name: 'prestamo_archivado_at', type: 'timestamptz', nullable: true })
   prestamoArchivadoAt?: Date | null;
 
+  @Column({ name: 'deuda_manual', type: 'jsonb', nullable: true })
+  deudaManual?: { totalCentavos: number; pagos: Array<{ centavos: number; fecha: string }> } | null;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 }

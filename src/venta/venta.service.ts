@@ -701,11 +701,22 @@ export class VentaService {
   // Metadato de presentación: la deuda del cliente reutiliza el ingreso de efectivo,
   // pero aún no representa dinero recibido pendiente de depositar.
   async describirDeudasCliente(rows: Gasto[]) {
-    const ids = [...new Set(rows.filter(row => row.saleId && row.salePaymentType === 'cash').map(row => row.saleId!))];
+    const ids = [...new Set(rows.filter(row => row.saleId && row.salePaymentType).map(row => row.saleId!))];
     if (!ids.length) return rows;
-    const ventas = await this.ventaRepo.find({ where: { id: In(ids) }, select: ['id', 'clienteId', 'vendedor'], loadEagerRelations: false });
-    const clientes = new Set(ventas.filter(v => v.clienteId || pedidoCliente(v.vendedor)).map(v => v.id));
-    return rows.map(row => ({ ...row, saleClientDebt: row.salePaymentType === 'cash' && clientes.has(row.saleId!) }));
+    const ventas = await this.ventaRepo.find({
+      where: { id: In(ids) }, relations: { cliente: true }, loadEagerRelations: false,
+      select: { id: true, clienteId: true, vendedor: true, cliente: { id: true, nombre: true } },
+    });
+    // Nombre del cliente (ficha o pedido "Gonzalo (Jorge)") para mostrar "Deuda J" en D.Extra.
+    const nombres = new Map(ventas.flatMap(v => {
+      const nombre = v.cliente?.nombre || pedidoCliente(v.vendedor)?.nombre || (v.clienteId ? 'Cliente' : null);
+      return nombre ? [[v.id, nombre] as const] : [];
+    }));
+    return rows.map(row => ({
+      ...row,
+      saleClientDebt: row.salePaymentType === 'cash' && nombres.has(row.saleId!),
+      saleClienteNombre: row.saleId ? nombres.get(row.saleId) || null : null,
+    }));
   }
 
   async getSalePayments(id: number) {

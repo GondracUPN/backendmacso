@@ -16,6 +16,7 @@ import { VentaService } from '../venta/venta.service';
 import { CreateGastoDto } from './dto/create-gasto.dto';
 import { UpdateGastoDto } from './dto/update-gasto.dto';
 import { CreateDevolucionPrestamoDto, CreatePrestamoClienteDto, UpdatePrestamoPersonaDto } from './dto/prestamo-cliente.dto';
+import { CrearDeudaManualDto, PagoDeudaManualDto } from './dto/deuda-manual.dto';
 import { UpsertGastoBudgetDto } from './dto/upsert-gasto-budget.dto';
 import { UpsertBolsaInvestmentDto } from './dto/upsert-bolsa-investment.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -80,6 +81,30 @@ export class GastosController {
     await this.svc.findOneAuth(user.userId, user.role, id);
     const saved = await this.ventaService.updateSaleIncomePayment(id, body);
     return (await this.ventaService.describirDeudasCliente([saved]))[0];
+  }
+
+  @Post('deudas')
+  createDeudaManual(@CurrentUser() user: JwtUserPayload, @Body() dto: CrearDeudaManualDto, @Query('userId') userId?: string) {
+    return this.svc.createDeudaManual(user.userId, user.role, dto, userId ? Number(userId) : undefined);
+  }
+
+  @Post('deudas/:id/pagos')
+  addPagoDeudaManual(@CurrentUser() user: JwtUserPayload, @Param('id', ParseIntPipe) id: number, @Body() dto: PagoDeudaManualDto) {
+    return this.svc.addPagoDeudaManual(user.userId, user.role, id, dto);
+  }
+
+  @Delete('deudas/:id/pagos/:index')
+  removePagoDeudaManual(
+    @CurrentUser() user: JwtUserPayload,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('index', ParseIntPipe) index: number,
+  ) {
+    return this.svc.removePagoDeudaManual(user.userId, user.role, id, index);
+  }
+
+  @Delete('deudas/:id')
+  removeDeudaManual(@CurrentUser() user: JwtUserPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.removeDeudaManual(user.userId, user.role, id);
   }
 
   @Post('prestamos-cliente')

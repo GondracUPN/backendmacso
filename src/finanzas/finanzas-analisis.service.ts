@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { debitBalanceSign, isPrestamoClienteConcept } from '../gastos/prestamo-cliente';
+import { DEUDA_MANUAL } from '../gastos/deuda-manual';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { TIPOS_DISPONIBLES } from './entities/cuenta-financiera.entity';
@@ -369,8 +370,8 @@ export class FinanzasAnalisisService {
              g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.clasificacion_financiera AS clasificacion,
              g.notas, g.sale_id AS "saleId"
         FROM gastos g
-       WHERE g.fecha BETWEEN $1 AND $2`,
-      [f.from, f.to],
+       WHERE g.fecha BETWEEN $1 AND $2 AND g.concepto <> $3`,
+      [f.from, f.to, DEUDA_MANUAL],
     );
     const esCobroAutomatico = (g: any) =>
       g.saleId != null || /^__SALE_|^__REFUND__/.test(String(g.notas || ''));

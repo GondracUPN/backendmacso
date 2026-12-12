@@ -16,6 +16,8 @@ import { ScheduledCharge } from '../schedules/scheduled-charge.entity';
 import { CatalogService } from '../catalog/catalog.service';
 import { validarVinculos } from '../finanzas/finanzas-vinculos';
 import { CreateDevolucionPrestamoDto, CreatePrestamoClienteDto } from './dto/prestamo-cliente.dto';
+import { CrearDeudaManualDto, PagoDeudaManualDto } from './dto/deuda-manual.dto';
+import { DEUDA_MANUAL } from './deuda-manual';
 import { DEVOLUCION_PRESTAMO_CONCEPT, PRESTAMO_BANCOS, PRESTAMO_CLIENTE_CONCEPT, PRESTAMO_CLIENTE_CONCEPTS, isPrestamoClienteConcept, isPrestamoClientePrincipal, toMoneyCents } from './prestamo-cliente';
 import { User } from '../auth/entities/user.entity';
 
@@ -130,6 +132,7 @@ export class GastosService {
     const metodoPago: 'debito' | 'credito' = dto.metodoPago === 'credito' ? 'credito' : 'debito';
     const isLoan = metodoPago === 'debito' && isPrestamoClientePrincipal(dto.concepto);
     const concepto = isLoan ? PRESTAMO_CLIENTE_CONCEPT : normConcept(dto.concepto);
+    if (concepto === DEUDA_MANUAL) throw new BadRequestException('Registra las deudas desde D.Extra.');
     const prestamoPersona = isLoan ? this.requirePrestamoPersona(dto.prestamoPersona) : null;
     // Si es crédito, forzamos USD (los consumos de tarjeta se guardan en USD)
     const moneda: 'PEN' | 'USD' = dto.moneda === 'USD' ? 'USD' : 'PEN';
@@ -436,8 +439,64 @@ export class GastosService {
   }
 
   // ——— Préstamos a clientes (movimientos de capital; ver prestamo-cliente.ts) ———
-  private prestamoOwner(userId: number, role: Role, targetUserId?: number) {
-    return role === 'admin' && targetUserId && Number.isInteger(targetUserId) ? targetUserId : userId;
+  private resolveDebitOwner(userId: number, role: Role, targetUserId?: number) {
+    return role === 'admin' && targetUserId && targetUserId > 0 && Number.isInteger(targetUserId) ? targetUserId : userId;
+  }
+
+  async createDeudaManual(userId: number, role: Role, dto: CrearDeudaManualDto, targetUserId?: number) {
+    this.assertValidDate(dto.fecha);
+    const owner = this.resolveDebitOwner(userId, role, targetUserId);
+    const totalCentavos = toMoneyCents(dto.monto);
+    if (!Number.isSafeInteger(totalCentavos) || totalCentavos < 1) throw new BadRequestException('Ingresa un monto válido.');
+    if (owner !== userId && !(await this.repo.manager.getRepository(User).existsBy({ id: owner }))) {
+      throw new NotFoundException('Usuario destino no encontrado.');
+    }
+    return this.repo.save(this.repo.create({
+      userId: owner, concepto: DEUDA_MANUAL, metodoPago: 'debito', moneda: dto.moneda, fecha: dto.fecha,
+      monto: '0.00', montoPen: '0.00', deudaManual: { totalCentavos, pagos: [] },
+    }));
+  }
+
+  async addPagoDeudaManual(userId: number, role: Role, id: number, dto: PagoDeudaManualDto) {
+    this.assertValidDate(dto.fecha);
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
+      if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      if (dto.fecha < String(row.fecha).slice(0, 10)) throw new BadRequestException('El pago no puede ser anterior a la deuda.');
+      const centavos = toMoneyCents(dto.monto);
+      const pagado = row.deudaManual.pagos.reduce((sum, pago) => sum + pago.centavos, 0);
+      if (!Number.isSafeInteger(centavos) || centavos < 1 || centavos > row.deudaManual.totalCentavos - pagado) {
+        throw new BadRequestException('El pago debe ser mayor a cero y no superar la deuda pendiente.');
+      }
+      row.deudaManual.pagos.push({ centavos, fecha: dto.fecha });
+      return repo.save(row);
+    });
+  }
+
+  async removePagoDeudaManual(userId: number, role: Role, id: number, index: number) {
+    if (!Number.isInteger(index) || index < 0) throw new BadRequestException('Índice de pago inválido.');
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
+      if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      if (index >= row.deudaManual.pagos.length) throw new NotFoundException('Pago no encontrado.');
+      row.deudaManual.pagos.splice(index, 1);
+      return repo.save(row);
+    });
+  }
+
+  async removeDeudaManual(userId: number, role: Role, id: number) {
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
+      if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      await repo.remove(row);
+      return { ok: true };
+    });
   }
 
   private assertValidDate(fecha: string) {
@@ -449,7 +508,7 @@ export class GastosService {
 
   /** Mismas reglas que POST /gastos/prestamos-cliente: soles y un banco de la lista. */
   private assertPrestamoGenerico(moneda: string, tarjeta?: string | null) {
-    if (moneda !== 'PEN') throw new BadRequestException('La moneda de los préstamos a clientes debe ser soles (PEN).');
+    if (moneda !== 'PEN') throw new BadRequestException('La moneda de los préstamos debe ser soles (PEN).');
     const banco = String(tarjeta || '').trim().toLowerCase();
     if (!(PRESTAMO_BANCOS as readonly string[]).includes(banco)) {
       throw new BadRequestException(`Elige el banco del préstamo: ${PRESTAMO_BANCOS.join(', ')}.`);
@@ -484,7 +543,7 @@ export class GastosService {
     if (!Number.isSafeInteger(cents) || cents < 1) throw new BadRequestException('Ingresa un monto válido.');
     this.assertValidDate(dto.fecha);
     const monto = (cents / 100).toFixed(2);
-    const owner = this.prestamoOwner(userId, role, targetUserId);
+    const owner = this.resolveDebitOwner(userId, role, targetUserId);
     if (owner !== userId) await this.assertPrestamoOwnerExists(owner);
     return this.repo.save(this.repo.create({
       userId: owner,
@@ -592,6 +651,7 @@ export class GastosService {
     }
     if (g.saleId) throw new BadRequestException('Este ingreso está vinculado a una venta. Edítalo desde la venta.');
     if (g.itfIngresoId) throw new BadRequestException('El ITF automático se modifica desde su ingreso.');
+    if (g.deudaManual || normConcept(dto.concepto) === DEUDA_MANUAL) throw new BadRequestException('Gestiona las deudas desde D.Extra.');
     if (g.concepto === LOAN_PAYMENT_CONCEPT && g.scheduledChargeId) throw new BadRequestException('Esta cuota forma parte del historial del préstamo.');
     if (g.metodoPago === 'debito' && g.concepto === DEVOLUCION_PRESTAMO_CONCEPT) throw new BadRequestException('Las devoluciones de préstamos se gestionan desde D.Extra.');
     const wasIncome = g.concepto === 'ingreso';
@@ -609,7 +669,7 @@ export class GastosService {
       }
     }
     if (isLoan && !wasLoan && g.scheduledChargeId) {
-      throw new BadRequestException('Un cargo programado no puede convertirse en préstamo a cliente.');
+      throw new BadRequestException('Un cargo programado no puede convertirse en préstamo.');
     }
     // Solo se exige al convertir o al cambiar moneda/banco: los préstamos antiguos se editan sin bloquearse.
     if (isLoan && (!wasLoan || (dto.moneda !== undefined && dto.moneda !== g.moneda) || (dto.tarjeta !== undefined && dto.tarjeta !== g.tarjeta))) {
@@ -726,8 +786,9 @@ export class GastosService {
     if (role !== 'admin' && g.userId !== userId) throw new ForbiddenException('No autorizado');
     if (g.saleId) throw new BadRequestException('Este ingreso está vinculado a una venta. Elimina la venta para borrar sus cobros.');
     if (g.itfIngresoId) throw new BadRequestException('El ITF automático se elimina junto con su ingreso.');
+    if (g.deudaManual) throw new BadRequestException('La deuda y sus pagos se registran en D.Extra.');
     if (g.concepto === LOAN_PAYMENT_CONCEPT && g.scheduledChargeId) throw new BadRequestException('Esta cuota forma parte del historial del préstamo.');
-    if (g.metodoPago === 'debito' && isPrestamoClienteConcept(g.concepto)) throw new BadRequestException('Los préstamos a clientes se gestionan desde D.Extra.');
+    if (g.metodoPago === 'debito' && isPrestamoClienteConcept(g.concepto)) throw new BadRequestException('Los préstamos se gestionan desde D.Extra.');
     if (g.concepto === 'gastos_recurrentes' || g.concepto === 'gastos_mensuales') {
       const query = this.schedulesRepo
         .createQueryBuilder('schedule')
