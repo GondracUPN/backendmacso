@@ -74,6 +74,29 @@ describe('ProductoService', () => {
     expect(service).toBeDefined();
   });
 
+  it('conserva una Compra Lima en soles y sin logística al crear, editar y recalcular tarifas', async () => {
+    let saved: any;
+    valorRepo.save.mockImplementation(async (value) => ({ id: 23, ...value }));
+    productoRepo.save.mockImplementation(async (value) => (saved = { id: 44, ...value }));
+    productoRepo.findOneOrFail.mockImplementation(async () => saved);
+    productoRepo.findOne.mockImplementation(async () => saved);
+    productoRepo.find.mockImplementation(async () => [saved]);
+    const fechaCompra = '2026-12-11';
+    const created = await service.create({ tipo: 'otro', estado: 'nuevo', compraLima: true,
+      valor: { valorProducto: 250, valorDec: 55, peso: 2, costoEnvio: 99, monedaCompra: 'USD', fechaCompra },
+    });
+    expect(created).toMatchObject({ origen: 'compra_lima', envioGrupoId: null, valor: {
+      monedaCompra: 'PEN', valorProducto: 250, valorSoles: 250, costoTotal: 250, costoEnvio: 0, valorDec: 0, peso: 0,
+    } });
+    expect(trackingRepo.create).toHaveBeenCalledWith({ productoId: 44, estado: 'recogido', fechaRecogido: fechaCompra });
+    expect(await service.update(44, { valor: { valorProducto: 275, fechaCompra: '2026-12-10' } })).toMatchObject({
+      valor: { monedaCompra: 'PEN', valorSoles: 275, costoTotal: 275, costoTotalProrrateado: 275, costoEnvio: 0 },
+    });
+    await expect(service.update(44, { valor: { peso: 1 } })).rejects.toThrow(/solo tiene costo/);
+    await expect(service.update(44, { vincularCon: 51 })).rejects.toThrow(/solo tiene costo/);
+    await expect(service.recalcularEnviosNuevaTarifa('2026-01-01')).resolves.toMatchObject({ afectados: 0 });
+  });
+
   it('el prorrateo de un ingreso nuevo conserva su cambio y su logística al editar después', async () => {
     const lots: any[] = [
       { id: 1, tipo: 'accesorios', stockInicial: 2, valor: { valorProducto: 20, valorSoles: 82, tipoCambioCompra: 4.1 } },
@@ -597,9 +620,23 @@ describe('ProductoService', () => {
       where: { catalogoEnviado: false, soloInventario: false },
     }));
     expect(inventarioRepo.find).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ enAlmacen: true, fotosTomadas: true }),
+      select: { productoId: true, enAlmacen: true, fotosTomadas: true },
     }));
     expect(result.map((producto) => producto.id)).toEqual([1]);
+  });
+
+  it('muestra la Compra Lima sin ficha en Servicios y solo la envía al estar lista', async () => {
+    ventaRepo.find.mockResolvedValue([{ productoId: 540 }]);
+    const local = { id: 536, origen: 'compra_lima', tipo: 'macbook', tracking: [] };
+    productoRepo.find.mockResolvedValue([local, { ...local, id: 539, archivadoAt: new Date() }, { ...local, id: 540 }]);
+    inventarioRepo.find.mockResolvedValue([]);
+    await expect(service.findPendientesCatalogo(false, true)).resolves.toMatchObject([{
+      ...local, catalogoFaltantes: ['confirmar almacén', 'terminar las fotos'],
+    }]);
+    await expect(service.findPendientesCatalogo()).resolves.toEqual([]);
+
+    inventarioRepo.find.mockResolvedValue([{ productoId: 536, enAlmacen: true, fotosTomadas: true }]);
+    await expect(service.findPendientesCatalogo()).resolves.toMatchObject([local]);
   });
 
   it('excluye todos los accesorios del envío automático incluso al recalcular', async () => {

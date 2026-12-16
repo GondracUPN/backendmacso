@@ -11,6 +11,7 @@ describe('Préstamos a clientes', () => {
     const repo: any = {
       create: jest.fn((value) => ({ ...value })),
       save: jest.fn(async (value) => {
+        if (Array.isArray(value)) return Promise.all(value.map((item) => repo.save(item)));
         const row = { ...value, id: value.id || nextId++ };
         const existing = rows.findIndex((item) => item.id === row.id);
         if (existing < 0) rows.push(row);
@@ -138,15 +139,18 @@ describe('Préstamos a clientes', () => {
     await expect(service.addDevolucionPrestamo(7, 'user' as any, loan.id, { monto: 0.01, banco: 'bcp', fecha: '2026-12-04' })).rejects.toThrow(/supera/);
   });
 
-  it('anula una devolución y solo elimina el préstamo sin devoluciones', async () => {
+  it('anula una devolución y envía el préstamo a la papelera con las que le quedan', async () => {
     const { service, rows } = makeService();
     const loan = await service.createPrestamoCliente(7, 'user' as any, loanDto);
     const ret = await service.addDevolucionPrestamo(7, 'user' as any, loan.id, { monto: 50, banco: 'bcp', fecha: '2026-12-02' });
-    await expect(service.removePrestamoCliente(7, 'user' as any, loan.id)).rejects.toThrow(/Anula primero/);
+    const kept = await service.addDevolucionPrestamo(7, 'user' as any, loan.id, { monto: 20, banco: 'bcp', fecha: '2026-12-03' });
+    await expect(service.removePrestamoCliente(8, 'user' as any, loan.id)).rejects.toThrow(ForbiddenException);
     await expect(service.removeDevolucionPrestamo(8, 'user' as any, ret.id)).rejects.toThrow(ForbiddenException);
     await service.removeDevolucionPrestamo(7, 'user' as any, ret.id);
     await service.removePrestamoCliente(7, 'user' as any, loan.id);
-    expect(rows).toHaveLength(0);
+    expect(rows.map((row) => row.id)).toEqual([loan.id, kept.id]);
+    expect(rows[0].deletedAt).toBeInstanceOf(Date);
+    expect(rows[1].deletedAt).toEqual(rows[0].deletedAt);
   });
 
   it('edita los campos del préstamo y solo lo reclasifica sin devoluciones', async () => {

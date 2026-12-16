@@ -72,7 +72,7 @@ export class ProductoController {
 
   @Get('catalog-pending')
   catalogPending() {
-    return this.productoService.findPendientesCatalogo();
+    return this.productoService.findPendientesCatalogo(false, true);
   }
 
   @Roles('admin')

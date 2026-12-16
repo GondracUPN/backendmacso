@@ -3,7 +3,18 @@ import { Controller, ForbiddenException, Get, Query, UseGuards } from '@nestjs/c
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, JwtUserPayload } from '../auth/decorators/current-user.decorator';
 
+/** Un usuario normal solo ve su propio vendedor; el administrador, el que pida. */
+const sellerScope = (user?: JwtUserPayload, vendedor?: string) => {
+  if (user?.role === 'admin') return vendedor;
+  const username = String(user?.username || '').toLowerCase();
+  if (username.includes('renato')) return 'Renato';
+  if (username.includes('gonzalo')) return 'Gonzalo';
+  throw new ForbiddenException('No se pudo determinar el vendedor autorizado.');
+};
+
+// Todo /analytics expone ventas, costos y márgenes: exige sesión en cada ruta.
 @Controller('analytics')
+@UseGuards(JwtAuthGuard)
 export class AnalyticsController {
   constructor(private readonly svc: AnalyticsService) {}
 
@@ -99,7 +110,6 @@ export class AnalyticsController {
   }
 
   @Get('finance')
-  @UseGuards(JwtAuthGuard)
   async finance(
     @Query('from') from?: string,
     @Query('to') to?: string,
@@ -117,13 +127,7 @@ export class AnalyticsController {
     @Query('strategy') strategy?: 'profit' | 'speed' | 'balanced',
     @CurrentUser() user?: JwtUserPayload,
   ) {
-    let scopedSeller = vendedor;
-    if (user?.role !== 'admin') {
-      const username = String(user?.username || '').toLowerCase();
-      if (username.includes('renato')) scopedSeller = 'Renato';
-      else if (username.includes('gonzalo')) scopedSeller = 'Gonzalo';
-      else throw new ForbiddenException('No se pudo determinar el vendedor autorizado.');
-    }
+    const scopedSeller = sellerScope(user, vendedor);
     return this.svc.financialDashboard({ from, to, groupBy, tipo, gama, procesador, pantalla, estado, ram, ssd, estadoTracking, vendedor: scopedSeller, budget: budget ? Number(budget) : undefined, strategy });
   }
 
@@ -148,6 +152,11 @@ export class AnalyticsController {
       pantalla,
       vendedor,
     });
+  }
+
+  @Get('sunat/regimenes')
+  async regimenes(@Query('from') from?: string, @Query('to') to?: string, @Query('vendedor') vendedor?: string, @CurrentUser() user?: JwtUserPayload) {
+    return this.svc.regimenes({ from, to, vendedor: sellerScope(user, vendedor) });
   }
 
   @Get('sunat/exchange-rate')

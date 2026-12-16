@@ -85,15 +85,34 @@ export function listPeriods(from?: string, to?: string, groupBy: GroupBy = 'mont
   return periods;
 }
 
+/**
+ * Períodos que debe mostrar una serie: todos los ya terminados, aunque no tengan movimientos (valen 0),
+ * y el mes o año en curso solo si ya tiene alguno. Nunca períodos futuros ni anteriores al primer registro.
+ */
+export function visiblePeriods(opts: {
+  from?: string; to?: string; first?: string; today: string; groupBy: GroupBy; withData: Iterable<string>;
+}): string[] {
+  const periods = new Set(opts.withData);
+  if (opts.first) {
+    const firstMonth = `${opts.first.slice(0, 7)}-01`;
+    const start = opts.from && opts.from > firstMonth ? opts.from : firstMonth;
+    const end = opts.to && opts.to < opts.today ? opts.to : opts.today;
+    const current = opts.groupBy === 'day' ? null : periodKey(opts.today, opts.groupBy);
+    for (const period of listPeriods(start, end, opts.groupBy)) if (period !== current) periods.add(period);
+  }
+  return [...periods].sort();
+}
+
 export function aggregateProfitByPeriod(
   rows: ProfitInput[],
-  opts: { from?: string; to?: string; groupBy?: GroupBy },
+  opts: { from?: string; to?: string; groupBy?: GroupBy; today?: string; first?: string },
 ): ProfitRow[] {
   const groupBy = (opts.groupBy || 'month') as GroupBy;
   let from = opts.from;
   let to = opts.to;
+  const { today } = opts;
 
-  if (!from || !to) {
+  if (!today && (!from || !to)) {
     const dates = rows
       .map((r) => normalizeDateString(r.fechaVenta))
       .filter((d): d is string => !!d);
@@ -102,9 +121,6 @@ export function aggregateProfitByPeriod(
     from = from || dates[0];
     to = to || dates[dates.length - 1];
   }
-
-  const periods = listPeriods(from, to, groupBy);
-  if (!periods.length) return [];
 
   const map = new Map<string, { income: number; cost: number }>();
   for (const row of rows) {
@@ -116,6 +132,9 @@ export function aggregateProfitByPeriod(
     map.set(key, curr);
   }
 
+  const periods = today
+    ? visiblePeriods({ from, to, first: opts.first, today, groupBy, withData: map.keys() })
+    : listPeriods(from, to, groupBy);
   return periods.map((period) => {
     const curr = map.get(period) || { income: 0, cost: 0 };
     const income = +curr.income.toFixed(2);

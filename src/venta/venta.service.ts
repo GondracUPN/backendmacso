@@ -19,6 +19,7 @@ import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, ILike, In, IsNull, Like, Not, Raw, Repository } from 'typeorm';
 import { Venta } from './venta.entity';
+import { ClienteComercial } from '../finanzas/entities/cliente-comercial.entity';
 import { VentaAdelanto, VentaAdelantoCuota } from './venta-adelanto.entity';
 import { CreateVentaDto } from './dto/create-venta.dto';
 import { UpdateVentaDto } from './dto/update-venta.dto';
@@ -835,12 +836,16 @@ export class VentaService {
       (sale as any).costoVendido = costoNeto;
     }
     const accessorySales = sales.filter((sale) => isAccessoryStock(sale.producto?.tipo));
-    if (!accessorySales.length) return sales.map(ventaConDesglose);
-    const ids = [...new Set(accessorySales.flatMap((sale) =>
-      (sale.distribucionStock?.length ? sale.distribucionStock : [{ productoId: sale.productoId, cantidad: sale.cantidad || 1 }])
-        .map((row) => Number(row.productoId)).filter(Boolean),
-    ))];
-    const lots = await this.productoRepo.find({ where: { id: In(ids) }, relations: ['valor'] });
+    const ids = [...new Set(sales.flatMap((sale) => {
+      if (isAccessoryStock(sale.producto?.tipo)) {
+        return (sale.distribucionStock?.length ? sale.distribucionStock : [sale])
+          .map((row) => Number(row.productoId));
+      }
+      return (sale.distribucionStock || [])
+        .filter((row) => row.nombre && row.productoId !== sale.productoId)
+        .map((row) => Number(row.productoId));
+    }).filter(Boolean))];
+    const lots = ids.length ? await this.productoRepo.find({ where: { id: In(ids) }, relations: ['valor'] }) : [];
     const byId = new Map(lots.map((lot) => [lot.id, lot]));
     for (const sale of accessorySales) {
       if (sale.costoPendiente) {
@@ -858,7 +863,13 @@ export class VentaService {
       sale.porcentajeGanancia = calculateProfitPercentage(profit, cost);
       (sale as any).costoVendido = +(cost - Number(sale.costoDevuelto || 0)).toFixed(2);
     }
-    return sales.map(ventaConDesglose);
+    return sales.map((sale) => {
+      const desgloseAccesorios = desgloseVentaConAccesorios(sale).map((parte) => ({
+        ...parte,
+        codigoInventario: byId.get(Number(parte.productoId))?.codigoInventario,
+      }));
+      return desgloseAccesorios.length ? { ...sale, desgloseAccesorios } : sale;
+    });
   }
 
   async findByProducto(productoId: number): Promise<Venta[]> {
@@ -952,16 +963,20 @@ export class VentaService {
     if (!clientes.length || !this.ledger || !this.gastoRepo) return ventas;
     const ids = clientes.map(v => v.id);
     const manager = this.transactionManager || this.ventaRepo.manager;
-    const [pagos, ingresos] = await Promise.all([
+    const clienteIds = [...new Set(clientes.map(v => v.clienteId).filter((id): id is number => Boolean(id)))];
+    const [pagos, ingresos, fichas] = await Promise.all([
       manager.getRepository(VentaPago).find({ where: { ventaId: In(ids) }, relations: ['liquidaciones'] }),
       manager.getRepository(Gasto).find({ where: { saleId: In(ids), concepto: 'ingreso' } }),
+      clienteIds.length ? manager.getRepository(ClienteComercial).find({ where: { id: In(clienteIds) }, select: { id: true, nombre: true } }) : Promise.resolve([] as ClienteComercial[]),
     ]);
+    const nombres = new Map(fichas.map(c => [c.id, c.nombre]));
     for (const v of clientes) {
       const pendiente = ingresos.filter(g => g.saleId === v.id && ['cash', 'debt'].includes(g.salePaymentType || ''))
         .reduce((n, g) => n + Math.max(0, toCents(g.monto) - toCents(g.saleReceivedAmount)), 0);
       const estado = finanzasVenta(this.ledger.ventaCalc(v), pagos.filter(p => p.ventaId === v.id).map(toPagoCalc));
       const deuda = Math.min(pendiente, estado.saldoPendienteCents);
-      Object.assign(v, { deudaCliente: fromCents(deuda), estadoPagoCliente: deuda > 0 ? 'pendiente' : 'pagado' });
+      const clienteNombre = (v.clienteId && nombres.get(v.clienteId)) || getPedidoClient(normalizeSellerLabel(v.vendedor)) || null;
+      Object.assign(v, { deudaCliente: fromCents(deuda), estadoPagoCliente: deuda > 0 ? 'pendiente' : 'pagado', clienteNombre });
     }
     return ventas;
   }

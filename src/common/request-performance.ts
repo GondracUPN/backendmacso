@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { CallHandler, ExecutionContext, Logger, NestInterceptor } from '@nestjs/common';
 import { AdvancedConsoleLogger, QueryRunner } from 'typeorm';
 import { Observable, tap } from 'rxjs';
+import { trackQueryForCacheInvalidation } from './app-cache';
 
 export const requestPerformance = new AsyncLocalStorage<{ queries: number }>();
 
@@ -10,6 +11,7 @@ export class PerformanceSqlLogger extends AdvancedConsoleLogger {
   logQuery(query: string, parameters?: any[], queryRunner?: QueryRunner) {
     const counter = requestPerformance.getStore();
     if (counter) counter.queries += 1;
+    trackQueryForCacheInvalidation(query, queryRunner);
     super.logQuery(query, parameters, queryRunner);
   }
 }

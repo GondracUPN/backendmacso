@@ -41,6 +41,8 @@ export class CreateProductoValorDto {
 }
 
 export class CreateProductoDto {
+  @IsOptional() @IsBoolean() compraLima?: boolean;
+
   @IsOptional() @IsIn(['con_caja', 'sin_caja', 'sin_indicar'])
   empaqueAccesorio?: 'con_caja' | 'sin_caja' | 'sin_indicar';
   @IsOptional() @IsInt() @Min(1) referenciaId?: number;

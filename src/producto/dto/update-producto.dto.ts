@@ -7,7 +7,7 @@ class UpdateProductoValorDto extends PartialType(CreateProductoValorDto) {}
 
 export class CotizarEnvioProductoDto extends PickType(CreateProductoValorDto, ['peso', 'valorDec', 'valorProducto', 'fechaCompra'] as const) {}
 
-export class UpdateProductoDto extends PartialType(OmitType(CreateProductoDto, ['valor'] as const)) {
+export class UpdateProductoDto extends PartialType(OmitType(CreateProductoDto, ['valor', 'compraLima'] as const)) {
   @IsOptional()
   @ValidateNested()
   @Type(() => UpdateProductoValorDto)

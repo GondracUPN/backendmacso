@@ -12,8 +12,9 @@ import { Venta } from '../venta/venta.entity';
 import { desgloseVentaConAccesorios } from '../venta/reparto-venta-equipo';
 import { Gasto } from '../gastos/entities/gasto.entity';
 import { In } from 'typeorm';
-import { aggregateProfitByPeriod, type GroupBy, type ProfitInput } from './profit.utils';
-import { financialTotals, productCost, roundMoney, saleAmounts, saleCost } from './financial-core';
+import { compararRegimenes } from './tax-regimes';
+import { aggregateProfitByPeriod, visiblePeriods, type GroupBy, type ProfitInput } from './profit.utils';
+import { financialTotals, netSaleAmounts, productCost, roundMoney, saleAmounts, saleCost } from './financial-core';
 import { formatAppleWatchModel, formatAppleWatchName } from '../common/product-name.util';
 import {
   buildInsights,
@@ -73,6 +74,8 @@ type AnalyticsUniverse = {
   productos: Producto[];
   ventas: Venta[];
   vendidosHistoricosIds: number[];
+  // Equipos perdidos (nunca llegaron) cuyo reclamo total ya fue reembolsado.
+  perdidosReembolsadosIds?: number[];
 };
 
 function parseDate(d?: string): Date | null {
@@ -89,8 +92,24 @@ function daysBetween(a?: string | Date | null, b?: string | Date | null): number
   return Math.round((db.getTime() - da.getTime()) / 86400000);
 }
 
+/** Fecha de calendario YYYY-MM-DD. Un Date de una columna sin zona se lee con sus partes locales. */
+function toDateKey(value: unknown): string {
+  if (!value) return '';
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+  }
+  return String(value).slice(0, 10);
+}
+
+/** Días de calendario desde `value` hasta hoy en Lima (no cuenta un día de más por la noche). */
+function daysSinceBusinessDay(value: unknown): number | null {
+  const key = toDateKey(value);
+  return key ? daysBetween(key, businessToday()) : null;
+}
+
 function businessToday(): string {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Lima', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
   const value = (type: string) => parts.find((part) => part.type === type)?.value || '';
   return `${value('year')}-${value('month')}-${value('day')}`;
 }
@@ -319,8 +338,11 @@ const sellerMetrics = (venta: Venta, seller: string, source: 'producto' | 'venta
     const cambioBase = Number(venta.tipoCambio || tc);
     const diferenciaCambio = venta.producto?.valor?.monedaCompra === 'PEN' ? 0 : valorUsd * (tc - cambioBase);
     const incluyeAccesorios = venta.distribucionStock?.some((part) => part.nombre && part.productoId !== venta.productoId);
+    // Compra en soles: valorProducto ya está en PEN. Devoluciones: como en saleCost (bruto).
+    const baseCompra = venta.producto?.valor?.monedaCompra === 'PEN' ? valorUsd : valorUsd * tc;
+    const ajusteDevolucion = (Number(venta.precioDevuelto) || 0) - (Number(venta.costoDevuelto) || 0);
     const cost = incluyeAccesorios && historicalCost != null ? (historicalCost + diferenciaCambio) / 2
-      : (valorUsd * tc + envioSoles) / 2;
+      : (baseCompra + envioSoles + ajusteDevolucion) / 2;
     const ganancia = income - cost;
     const porcentaje = cost > 0 ? (ganancia / cost) * 100 : 0;
     return {
@@ -482,7 +504,7 @@ export class AnalyticsService {
   }
 
   private async getAnalyticsUniverseCached(): Promise<AnalyticsUniverse> {
-    return this.rememberCached('analytics:universe:v3', ANALYTICS_UNIVERSE_TTL_MS, async () => {
+    return this.rememberCached('analytics:universe:v5', ANALYTICS_UNIVERSE_TTL_MS, async () => {
       const [productos, ventas] = await Promise.all([
         this.prodRepo.find({
           relations: ['valor', 'detalle', 'tracking'],
@@ -500,17 +522,30 @@ export class AnalyticsService {
           .getMany(),
       ]);
 
+      // Una devolución total (cancelada) devuelve el equipo: no cuenta como vendido para el stock.
       const vendidosHistoricosIds = ventas
+        .filter((v) => v.estadoComercial !== 'cancelada')
         .map((v) => Number(v.productoId))
         .filter((id) => Number.isFinite(id) && id > 0);
 
-      return { productos, ventas, vendidosHistoricosIds };
+      // Reclamos de paquetes que no llegaron y ya se cobraron (los parciales por daño o taxes no cuentan).
+      let perdidosReembolsadosIds: number[] = [];
+      try {
+        const rows: Array<{ producto_id: number }> = await this.prodRepo.manager.query(
+          `SELECT DISTINCT producto_id FROM reembolsos WHERE tipo_reclamo = 'no_llego' AND estado = 'recibido'`,
+        );
+        perdidosReembolsadosIds = rows.map((r) => Number(r.producto_id)).filter((id) => Number.isFinite(id));
+      } catch {
+        perdidosReembolsadosIds = [];
+      }
+
+      return { productos, ventas, vendidosHistoricosIds, perdidosReembolsadosIds };
     });
   }
 
   // Stale‑while‑revalidate wrapper for the heavy summary aggregation
   async summaryCached(params: Params) {
-    const key = appCacheKey(this.cache, this.buildKey('analytics:summary:v6', params));
+    const key = appCacheKey(this.cache, this.buildKey('analytics:summary:v7', params));
     const cached: any = await this.cache.get(key);
     const now = Date.now();
     const revalidateMs = 120_000; // recompute in background every 2 min if accessed
@@ -565,7 +600,7 @@ export class AnalyticsService {
       procesador,
       pantalla,
     });
-    const { productos, ventas: universeVentas, vendidosHistoricosIds } =
+    const { productos, ventas: universeVentas, vendidosHistoricosIds, perdidosReembolsadosIds = [] } =
       await this.getAnalyticsUniverseCached();
     let ventas = universeVentas.filter((v) => {
       if (!v.fechaVenta) return false;
@@ -586,20 +621,44 @@ export class AnalyticsService {
       return prod ? matchesProductFilters(prod) : true;
     });
 
-    // Costo de la venta segun los lotes utilizados, no segun compras del mes.
-    for (const v of ventas) {
-      const amounts = saleAmounts(v, productoById);
-      if (amounts.profit != null) {
-        v.ganancia = amounts.profit as any;
-        v.porcentajeGanancia = (amounts.markup ?? 0) as any;
-      }
-    }
+    // Importes netos de devoluciones, calculados una sola vez sobre la venta original.
+    // Se trabaja con copias: el universo está en caché compartida y saleCost lee `ganancia`.
+    // precioVenta pasa a ser el ingreso neto; ganancia queda null si el costo está pendiente.
+    const originalById = new Map<number, Venta>();
+    const copySale = (v: Venta, values: Partial<Venta>) =>
+      Object.assign(Object.create(Object.getPrototypeOf(v)), v, values) as Venta;
+    ventas = ventas.map((v) => {
+      originalById.set(v.id, v);
+      const net = netSaleAmounts(v, productoById);
+      return copySale(v, {
+        precioVenta: net.income as any,
+        cantidad: net.units as any,
+        ganancia: net.profit as any,
+        porcentajeGanancia: (net.markup ?? (net.profit == null ? null : 0)) as any,
+      });
+    })
+      // Devolución total con el equipo de vuelta al stock: no deja ingreso, costo ni pérdida.
+      .filter((v) => !(v.estadoComercial === 'cancelada' && Number(v.precioVenta) === 0 && v.ganancia != null && Number(v.ganancia) === 0));
 
     const sellerTarget = normalizeSeller(vendedor);
     if (sellerTarget) {
       ventas = ventas
         .filter((v) => matchesProductoSeller((v.producto as any) || productoById.get(v.productoId), sellerTarget))
-        .map((v) => mapVentaForSeller(v, sellerTarget, 'producto', saleCost(v, productoById)))
+        .map((v) => {
+          const original = originalById.get(v.id) || v;
+          const metrics = sellerMetrics(original, sellerTarget, 'producto', saleCost(original, productoById));
+          if (!metrics) return null;
+          // sellerMetrics trabaja con importes brutos: se descuenta la parte devuelta al cliente.
+          const income = roundMoney(metrics.income - Number(original.precioDevuelto || 0) * metrics.share);
+          const pending = v.ganancia == null;
+          const ganancia = pending ? null : roundMoney(metrics.ganancia);
+          const cost = ganancia == null ? null : income - ganancia;
+          return copySale(v, {
+            precioVenta: income as any,
+            ganancia: ganancia as any,
+            porcentajeGanancia: (ganancia == null ? null : cost && cost > 0 ? (ganancia / cost) * 100 : 0) as any,
+          });
+        })
         .filter(Boolean) as Venta[];
     }
 
@@ -610,16 +669,19 @@ export class AnalyticsService {
     const purchasedUnits = (p: Producto) => isAccessory(p) ? Math.max(0, Number((p as any).stockInicial || 0)) : 1;
     const remainingUnits = (p: Producto) => isAccessory(p)
       ? Math.max(0, Number((p as any).stockActual || 0))
-      : (vendidosHistoricos.has(p.id) ? 0 : 1);
-    const soldUnits = (v: Venta) => Math.max(1, Number((v as any).cantidad || 1));
+      // Un equipo cerrado (perdido / no comercializable) ya no es stock aunque no se haya vendido.
+      : (vendidosHistoricos.has(p.id) || p.cierreMotivo ? 0 : 1);
+    // `cantidad` ya es neta de devoluciones (0 en una venta cancelada que dejó pérdida).
+    const soldUnits = (v: Venta) => v.estadoComercial === 'cancelada' ? 0 : Math.max(1, Number((v as any).cantidad || 1));
 
     // Filtered products view for inventory calculations
     const productosFiltered = productos.filter((p) => {
       if (isAccessory(p)) return false;
       if (!matchesProductFilters(p)) return false;
       if (sellerTarget && !matchesProductoSeller(p, sellerTarget)) return false;
-      if (dFromCompra && (!p.valor || new Date(p.valor.fechaCompra) < dFromCompra)) return false;
-      if (dToCompra && (!p.valor || new Date(p.valor.fechaCompra) > dToCompra)) return false;
+      // Por fecha de calendario (no por hora): una compra del último día del mes entra en ese mes.
+      if (dFromCompra && (!p.valor || toDateKey(p.valor.fechaCompra) < String(fromCompra).slice(0, 10))) return false;
+      if (dToCompra && (!p.valor || toDateKey(p.valor.fechaCompra) > String(toCompra).slice(0, 10))) return false;
       if (estadoTracking) {
         const estados = (p.tracking || []).map((t) => t.estado);
         if (!estados.includes(estadoTracking as any)) return false;
@@ -780,8 +842,10 @@ export class AnalyticsService {
     };
 
     const productCostParts = (p: Producto) => {
-      const valorProductoUsd = Number(p.valor?.valorProducto ?? 0) || 0;
-      const baseSoles = Number(p.valor?.valorSoles ?? (valorProductoUsd * 3.7)) || 0;
+      const valorProducto = Number(p.valor?.valorProducto ?? 0) || 0;
+      // Compra en soles: valorProducto ya está en PEN. Solo una compra en USD sin valorSoles usa 3.7.
+      const fallbackSoles = p.valor?.monedaCompra === 'PEN' ? valorProducto : valorProducto * 3.7;
+      const baseSoles = Number(p.valor?.valorSoles ?? fallbackSoles) || 0;
       const costoTotal = Number(p.valor?.costoTotal ?? 0) || 0;
       const envioInferido = Math.max(0, costoTotal - baseSoles);
       const envioSoles =
@@ -824,6 +888,15 @@ export class AnalyticsService {
       .toFixed(2);
     const capitalInmovilizado = +(capitalInmovilizadoProducto + capitalInmovilizadoEnvio).toFixed(2);
 
+    // Los accesorios van aparte: no entran en las métricas de equipos. Cuenta el stock que queda hoy.
+    const capitalAccesorios = +productos
+      .filter((p) => isAccessory(p) && !p.archivadoAt && !p.cierreMotivo)
+      .reduce((s, p) => s + (Number(p.valor?.costoTotalProrrateado ?? p.valor?.costoTotal ?? 0) || 0)
+        * Math.min(1, remainingUnits(p) / Math.max(1, purchasedUnits(p)))
+        * productoShareForSeller(p, sellerTarget), 0)
+      .toFixed(2);
+    const capitalPorProducto = new Map(unsoldValuation.map((row) => [row.p.id, row.total]));
+
     // Compras del período (filtradas por fecha de compra)
     const comprasPeriodoUnidades = +productosFiltered
       .reduce((s, p) => s + purchasedUnits(p) * (productoShareById.get(p.id) ?? 1), 0)
@@ -841,7 +914,11 @@ export class AnalyticsService {
       tipo: p.tipo,
       display: productDisplayClean(p),
       fechaCompra: p.valor?.fechaCompra,
-      precioUSD: +(Number(p.valor?.valorProducto ?? 0) * (productoShareById.get(p.id) ?? 1) || 0).toFixed(2),
+      monedaCompra: p.valor?.monedaCompra === 'PEN' ? 'PEN' : 'USD',
+      // Solo las compras en dólares tienen precio USD; las de soles van en valorSoles.
+      precioUSD: p.valor?.monedaCompra === 'PEN' ? null
+        : +(Number(p.valor?.valorProducto ?? 0) * (productoShareById.get(p.id) ?? 1) || 0).toFixed(2),
+      valorSoles: +(productCostParts(p).baseSoles * (productoShareById.get(p.id) ?? 1)).toFixed(2),
       costoTotal: +(Number(p.valor?.costoTotal ?? 0) * (productoShareById.get(p.id) ?? 1) || 0).toFixed(2),
       participacion: purchasedUnits(p) * (productoShareById.get(p.id) ?? 1),
     }));
@@ -870,7 +947,7 @@ export class AnalyticsService {
     const sunatGananciaTotal = +(ventas.reduce((s, v) => s + (Number(v.ganancia) || 0), 0)).toFixed(2);
 
     // No vendidos del período (comprados en el período y aún sin vender)
-    const nowForNoVendidos = new Date();
+
     const noVendidosDelPeriodo = productosFiltered
       .filter((p) => remainingUnits(p) > 0)
       .map((p) => {
@@ -879,13 +956,14 @@ export class AnalyticsService {
           .filter((x): x is string => !!x)
           .sort();
         const frg = recogidos.length ? recogidos[recogidos.length - 1] : undefined;
-        const dias = daysBetween(frg || null, nowForNoVendidos);
+        const dias = daysSinceBusinessDay(frg || null);
         return {
           productoId: p.id,
           tipo: p.tipo,
           display: productDisplayClean(p),
           costoTotal: +(Number(p.valor?.costoTotal ?? 0) * (remainingUnits(p) / Math.max(1, purchasedUnits(p))) * (productoShareById.get(p.id) ?? 1) || 0).toFixed(2),
           participacion: remainingUnits(p) * (productoShareById.get(p.id) ?? 1),
+          capitalInmovilizado: +(capitalPorProducto.get(p.id) ?? 0).toFixed(2),
           fechaCompra: p.valor?.fechaCompra,
           fechaRecogido: frg || null,
           diasDesdeRecogido: dias,
@@ -911,7 +989,6 @@ export class AnalyticsService {
     }));
 
     // Aging buckets for unsold
-    const today = new Date();
     const aging: any = { bucket15_29: [], bucket30_59: [], bucket60_plus: [] };
     function pushAging(p: Producto, dias: number) {
       const item = {
@@ -935,7 +1012,7 @@ export class AnalyticsService {
         .filter((x): x is string => !!x)
         .sort();
       const fr = recogidos.length ? recogidos[recogidos.length - 1] : undefined;
-      const d = daysBetween(fr || null, today);
+      const d = daysSinceBusinessDay(fr || null);
       if (d != null) pushAging(p, d);
     }
 
@@ -954,9 +1031,20 @@ export class AnalyticsService {
       .sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([month, arr]) => {
         const ingresos = +(arr.reduce((s, x) => s + Number(x.precioVenta), 0)).toFixed(2);
-        const ganancia = +(arr.reduce((s, x) => s + Number(x.ganancia), 0)).toFixed(2);
-        const margenPromedio = mean(arr.map((x) => Number(x.porcentajeGanancia))) ?? 0;
-        return { month, ventas: arr.length, ingresos, ganancia, margenPromedio: +(margenPromedio?.toFixed(3) || 0) };
+        const conCosto = arr.filter((x) => x.ganancia != null);
+        const ganancia = +(conCosto.reduce((s, x) => s + Number(x.ganancia), 0)).toFixed(2);
+        // Ingreso de las ventas con costo conocido: base correcta para el margen del mes.
+        const ingresosConCosto = +(conCosto.reduce((s, x) => s + Number(x.precioVenta), 0)).toFixed(2);
+        const margenPromedio = mean(conCosto.map((x) => Number(x.porcentajeGanancia))) ?? 0;
+        return {
+          month,
+          ventas: arr.filter((x) => x.estadoComercial !== 'cancelada').length,
+          ingresos,
+          ganancia,
+          ingresosConCosto,
+          ventasSinCosto: arr.length - conCosto.length,
+          margenPromedio: +(margenPromedio?.toFixed(3) || 0),
+        };
       });
 
     // Logistics: compra -> recepción (per product), recepción -> recogido (per product), recogido -> venta (per sale)
@@ -1088,7 +1176,22 @@ export class AnalyticsService {
       compraAVenta: { mean: mean(byType_compraToVenta.get(tipo) || []), median: median(byType_compraToVenta.get(tipo) || []) },
     }));
 
+    // Paquetes perdidos: equipos cerrados como 'perdido' (nunca entregados) sobre los equipos comprados del filtro.
+    const reembolsadosSet = new Set(perdidosReembolsadosIds);
+    const perdidos = productosFiltered.filter((p) => p.cierreMotivo === 'perdido');
+    const perdidosReembolsados = perdidos.filter((p) => reembolsadosSet.has(p.id)).length;
+    const paquetesTotal = productosFiltered.length;
+    const paquetesPerdidos = {
+      total: paquetesTotal,
+      perdidos: perdidos.length,
+      reembolsados: perdidosReembolsados,
+      sinReembolso: perdidos.length - perdidosReembolsados,
+      rate: paquetesTotal ? +(perdidos.length / paquetesTotal * 100).toFixed(2) : 0,
+      rateReembolsados: paquetesTotal ? +(perdidosReembolsados / paquetesTotal * 100).toFixed(2) : 0,
+    };
+
     const logistica = {
+      paquetesPerdidos,
       compraARecepcion: { mean: mean(compraToRecepDays), median: median(compraToRecepDays) },
       compraARecogido: { mean: mean(compraToRecogDays), median: median(compraToRecogDays) },
       recepcionARecogido: { mean: mean(recepToRecogDays), median: median(recepToRecogDays) },
@@ -1315,7 +1418,7 @@ export class AnalyticsService {
       g.comprasDet.push({
         productoId: p.id,
         fechaCompra: p.valor?.fechaCompra || null,
-        precioUSD: compraUnitUsd || null,
+        precioUSD: p.valor?.monedaCompra === 'PEN' ? null : compraUnitUsd || null,
         costoTotal: compraUnitCost || null,
         estado: p.estado || null,
         ram: a.ram || null,
@@ -1338,6 +1441,7 @@ export class AnalyticsService {
       const k: GroupKey = [a.tipo || 'otro', a.gama || '-', a.proc || '-', a.pantalla || '-', estado, ram || '-', ssd || '-'].join('|');
       const g: Group = groups.get(k) || { tipo: a.tipo || 'otro', gama: a.gama || '', proc: a.proc || '', pantalla: a.pantalla || '', estado, ram, ssd, compras: [], ventas: [], margenes: [], comprasDet: [], ventasDet: [], ramSet: new Set(), ssdSet: new Set() };
       const ventaUnits = soldUnits(v);
+      if (ventaUnits <= 0) continue;
       const ventaUnitPrice = (Number(v.precioVenta) || 0) / ventaUnits;
       const ventaUnitGain = (Number(v.ganancia) || 0) / ventaUnits;
       for (let unit = 0; unit < ventaUnits; unit += 1) {
@@ -1438,8 +1542,9 @@ export class AnalyticsService {
     }).sort((a,b)=> (b.ventas.count||0) - (a.ventas.count||0));
 
     // Alerts
+    // Sin costo conocido no hay margen que evaluar.
     const lowMarginVentas = ventas
-      .filter((v) => Number(v.porcentajeGanancia) < marginThreshold)
+      .filter((v) => v.ganancia != null && v.porcentajeGanancia != null && Number(v.porcentajeGanancia) < marginThreshold)
       .map((v) => ({
         id: v.id,
         productoId: v.productoId,
@@ -1460,13 +1565,13 @@ export class AnalyticsService {
       if (!estado || (ventasByProducto.get(p.id)?.length)) continue; // ignore sold
 
       if (estado === 'comprado_en_camino') {
-        const d = daysBetween(p.valor?.fechaCompra || null, new Date());
+        const d = daysSinceBusinessDay(p.valor?.fechaCompra || null);
         if (d != null && d > lateDays) {
           transitLongItems.push({ productoId: p.id, tipo: p.tipo, display: productDisplayClean(p), estado, dias: d, transportista: latest?.transportista, casillero: latest?.casillero });
         }
       }
       if (estado === 'en_eshopex') {
-        const d = daysBetween(latest?.fechaRecepcion || null, new Date());
+        const d = daysSinceBusinessDay(latest?.fechaRecepcion || null);
         if (d != null && d > lateDays) {
           transitLongItems.push({ productoId: p.id, tipo: p.tipo, display: productDisplayClean(p), estado, dias: d, transportista: latest?.transportista, casillero: latest?.casillero });
         }
@@ -1501,6 +1606,7 @@ export class AnalyticsService {
         capitalInmovilizado,
         capitalInmovilizadoProducto,
         capitalInmovilizadoEnvio,
+        capitalAccesorios,
         capitalTotal,
         comprasPeriodoUnidades,
         comprasPeriodoCapital,
@@ -1550,7 +1656,7 @@ export class AnalyticsService {
     const group = params.groupBy || 'month';
     const periodOf = (date: string) => group === 'day' ? date.slice(0, 10) : group === 'year' ? date.slice(0, 4) : date.slice(0, 7);
     const dateKey = (value: unknown): string => {
-      if (value instanceof Date) return Number.isNaN(value.getTime()) ? '' : value.toISOString().slice(0, 10);
+      if (value instanceof Date) return toDateKey(value);
       const text = String(value || '');
       return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '';
     };
@@ -1573,7 +1679,7 @@ export class AnalyticsService {
       if (seller && !sellerPart) return [];
       const share = sellerPart?.share ?? 1;
       const included = desgloseVentaConAccesorios(sale).filter((part) => part.nombre && part.productoId !== sale.productoId);
-      const refund = included.length ? Number(sale.precioDevuelto || 0) * share : 0;
+      const refund = Number(sale.precioDevuelto || 0) * share;
       const income = roundMoney((sellerPart ? sellerPart.income : Number(sale.precioVenta || 0)) - refund);
       const cost = totalCost == null ? null : roundMoney((sellerPart ? sellerPart.cost : totalCost) - refund);
       const row = {
@@ -1585,7 +1691,7 @@ export class AnalyticsService {
         state: product.estado || 'Sin estado',
         date: String(sale.fechaVenta).slice(0, 10),
         purchaseDate: dateKey(product.valor?.fechaCompra),
-        units: Number(sale.cantidad || 1) * share,
+        units: (sale.estadoComercial === 'cancelada' ? 0 : Math.max(0, Number(sale.cantidad || 1) - Number(sale.cantidadDevuelta || 0))) * share,
         income,
         cost,
         profit: cost == null ? null : roundMoney(income - cost),
@@ -1633,6 +1739,8 @@ export class AnalyticsService {
     const soldIds = new Set(ventas.filter((sale) => String(productsById.get(sale.productoId)?.tipo || '').toLowerCase() !== 'accesorios').map((sale) => sale.productoId));
     const inventoryRows = selectedProducts.filter((product) => !seller || productoShareForSeller(product, seller) > 0).map((product) => {
       const accessory = String(product.tipo).toLowerCase() === 'accesorios';
+      // Un equipo cerrado (perdido, cancelado o no comercializable) ya no es stock.
+      if (product.cierreMotivo) return null;
       const units = accessory ? Math.max(0, Number(product.stockActual || 0)) : soldIds.has(product.id) ? 0 : 1;
       if (!units) return null;
       const cost = productCost(product);
@@ -1674,7 +1782,7 @@ export class AnalyticsService {
       let total = 0;
       for (const product of selectedProducts) {
         const share = productoShareForSeller(product, seller);
-        if (seller && share <= 0) continue;
+        if (product.cierreMotivo || (seller && share <= 0)) continue;
         const purchaseDate = dateKey(product.valor?.fechaCompra);
         if (!purchaseDate || purchaseDate > periodEnd) continue;
         const accessory = String(product.tipo).toLowerCase() === 'accesorios';
@@ -1742,6 +1850,13 @@ export class AnalyticsService {
       if (row.cost == null) period.missingCosts++;
       else period.cost += row.cost;
     }
+    // Un período ya terminado sin ventas ni compras se muestra en 0; no desaparece de la serie.
+    const firstRecord = [...allPurchases.map((product) => dateKey(product.valor?.fechaCompra)), ...allSaleRows.map((row) => row.date)]
+      .filter(Boolean).sort()[0];
+    if (group !== 'day' || params.from) {
+      visiblePeriods({ from: params.from, to: params.to, first: firstRecord, today: businessToday(), groupBy: group as GroupBy, withData: periods.keys() })
+        .forEach(at);
+    }
     const evolution = Array.from(periods.values()).sort((a, b) => a.period.localeCompare(b.period)).map((row) => ({
       period: row.period,
       purchases: roundMoney(row.purchases),
@@ -1749,6 +1864,43 @@ export class AnalyticsService {
       cost: row.missingCosts ? null : roundMoney(row.cost),
       grossProfit: row.missingCosts ? null : roundMoney(row.income - row.cost),
       missingCosts: row.missingCosts,
+    }));
+    // Capital mes a mes, sin depender del rango: de lo comprado en el mes, cuánto ya se vendió (al costo,
+    // se vendiera cuando se vendiera) y cuánto sigue en stock hoy; y lo que movieron las ventas de ese mes.
+    const emptyCapital = () => ({ invested: 0, recovered: 0, unsold: 0, salesCost: 0, salesIncome: 0, missingPurchases: 0, missingRecovered: 0, missingUnsold: 0, missingSales: 0 });
+    const capitalMonths = new Map<string, ReturnType<typeof emptyCapital>>();
+    const capitalAt = (date: string) => {
+      const key = date.slice(0, 7);
+      if (!capitalMonths.has(key)) capitalMonths.set(key, emptyCapital());
+      return capitalMonths.get(key)!;
+    };
+    for (const product of allPurchases) {
+      const month = capitalAt(dateKey(product.valor?.fechaCompra));
+      const cost = productCost(product);
+      if (cost == null) month.missingPurchases++;
+      else month.invested += cost * productoShareForSeller(product, seller);
+    }
+    for (const row of inventoryRows) {
+      const month = capitalAt(row.purchaseDate);
+      if (row.capital == null) month.missingUnsold++;
+      else month.unsold += Number(row.capital);
+    }
+    for (const row of allSaleRows) {
+      const bought = capitalAt(row.purchaseDate);
+      const sold = capitalAt(row.date);
+      sold.salesIncome += row.income;
+      if (row.cost == null) { bought.missingRecovered++; sold.missingSales++; }
+      else { bought.recovered += row.cost; sold.salesCost += row.cost; }
+    }
+    visiblePeriods({ first: firstRecord, today: businessToday(), groupBy: 'month', withData: capitalMonths.keys() }).forEach(capitalAt);
+    // period '' agrupa los registros sin fecha de compra, para que la suma cuadre con el total.
+    const capitalByMonth = [...capitalMonths].sort(([a], [b]) => a.localeCompare(b)).map(([period, row]) => ({
+      period,
+      invested: row.missingPurchases ? null : roundMoney(row.invested),
+      recovered: row.missingRecovered ? null : roundMoney(row.recovered),
+      unsold: row.missingUnsold ? null : roundMoney(row.unsold),
+      salesIncome: roundMoney(row.salesIncome),
+      salesCost: row.missingSales ? null : roundMoney(row.salesCost),
     }));
     const agingBounds = [15, 30, 60];
     const aging = ['0-15', '16-30', '31-60', '60+'].map((label, index) => {
@@ -1857,7 +2009,7 @@ export class AnalyticsService {
         expenseStatus: 'Los gastos existentes no separan de forma verificable negocio y gastos personales.',
         cashStatus: 'Los registros de cobros y pagos no cubren todas las operaciones.',
       },
-      evolution, categories, models: aggregateSales('model'), states: aggregateSales('state'), inventory: { aging, byStatus: inventoryByStatus, records: inventoryRows },
+      evolution, capitalByMonth, categories, models: aggregateSales('model'), states: aggregateSales('state'), inventory: { aging, byStatus: inventoryByStatus, records: inventoryRows },
       sales: saleRows,
       purchases: allPurchases.map((product) => ({
         id: product.id, name: productDisplayClean(product),
@@ -1867,6 +2019,15 @@ export class AnalyticsService {
       })),
       insights, projection, investment, comparison,
     };
+  }
+
+  /** Compara RER, MYPE Tributario y General con IGV sobre las ventas del período. */
+  async regimenes(params: { from?: string; to?: string; vendedor?: string }) {
+    const [{ productos }, dashboard] = await Promise.all([
+      this.getAnalyticsUniverseCached(),
+      this.financialDashboard({ vendedor: params.vendedor }),
+    ]);
+    return compararRegimenes({ sales: dashboard.sales, purchases: dashboard.purchases, products: productos, from: params.from, to: params.to });
   }
 
   async profit(params: ProfitParams) {
@@ -1900,28 +2061,39 @@ export class AnalyticsService {
 
     const sellerTarget = normalizeSeller(vendedor);
     const rows: ProfitInput[] = [];
+    // Ventas sin costo conocido: no entran en la curva de ganancia, pero se informan.
+    let missingCosts = 0;
     for (const v of ventas) {
       if (!v.fechaVenta) continue;
       const historicalCost = saleCost(v, productsById);
-      if (historicalCost == null) continue;
+      if (historicalCost == null) {
+        if (!sellerTarget || sellerMetrics(v, sellerTarget, 'venta', 0)) missingCosts++;
+        continue;
+      }
+      // Importes netos: lo devuelto al cliente sale del ingreso y del costo (la ganancia no cambia).
+      const refund = Number(v.precioDevuelto || 0);
       if (sellerTarget) {
         const metrics = sellerMetrics(v, sellerTarget, 'venta', historicalCost);
         if (!metrics) continue;
-        rows.push({ fechaVenta: v.fechaVenta, income: metrics.income, cost: metrics.cost });
+        rows.push({ fechaVenta: v.fechaVenta, income: metrics.income - refund * metrics.share, cost: metrics.cost - refund * metrics.share });
       } else {
-        const costoTotal = historicalCost;
-        const income = Number(v.precioVenta ?? 0) || 0;
-        rows.push({ fechaVenta: v.fechaVenta, income, cost: costoTotal });
+        const income = (Number(v.precioVenta ?? 0) || 0) - refund;
+        rows.push({ fechaVenta: v.fechaVenta, income, cost: historicalCost - refund });
       }
     }
 
-    const resultRows = aggregateProfitByPeriod(rows, { from, to, groupBy });
+    // Con un rango, los meses terminados sin ventas cuentan desde que hay registros del negocio; sin rango, desde la primera venta.
+    const first = (from
+      ? [...universeProductos.map((product) => toDateKey(product.valor?.fechaCompra)), ...universeVentas.map((v) => toDateKey(v.fechaVenta))]
+      : rows.map((row) => toDateKey(row.fechaVenta))).filter(Boolean).sort()[0];
+    const resultRows = aggregateProfitByPeriod(rows, { from, to, groupBy, today: businessToday(), first });
     return {
       currency: 'PEN',
       groupBy,
       from,
       to,
       rows: resultRows,
+      missingCosts,
     };
   }
 
@@ -1998,18 +2170,19 @@ export class AnalyticsService {
       if (historicalCost == null) continue;
       const vDateStr = String(v.fechaVenta).slice(0, 10);
       if (!vDateStr) continue;
+      const refund = Number(v.precioDevuelto || 0);
       if (sellerTarget) {
         const metrics = sellerMetrics(v, sellerTarget, 'venta', historicalCost);
         if (!metrics) continue;
-        const cost = metrics.cost;
-        const income = metrics.income;
+        const cost = metrics.cost - refund * metrics.share;
+        const income = metrics.income - refund * metrics.share;
         const profit = income - cost;
         if (inRange(vDateStr, from, to)) {
           const curr = metricsByKey.get('current')!;
           curr.income += income;
           curr.cost += cost;
           curr.profit += profit;
-          curr.orders = (curr.orders || 0) + 1;
+          curr.orders = (curr.orders || 0) + (v.estadoComercial === 'cancelada' ? 0 : 1);
           const name = v.producto ? productDisplayClean(v.producto as any) : `#${v.productoId}`;
           const top = topProductMap.get(name) || { name, profit: 0 };
           top.profit += profit;
@@ -2020,12 +2193,12 @@ export class AnalyticsService {
           prev.income += income;
           prev.cost += cost;
           prev.profit += profit;
-          prev.orders = (prev.orders || 0) + 1;
+          prev.orders = (prev.orders || 0) + (v.estadoComercial === 'cancelada' ? 0 : 1);
         }
         continue;
       }
-      const cost = historicalCost;
-      const income = Number(v.precioVenta ?? 0) || 0;
+      const cost = historicalCost - refund;
+      const income = (Number(v.precioVenta ?? 0) || 0) - refund;
       const profit = income - cost;
 
       if (inRange(vDateStr, from, to)) {
@@ -2033,7 +2206,7 @@ export class AnalyticsService {
         curr.income += income;
         curr.cost += cost;
         curr.profit += profit;
-        curr.orders = (curr.orders || 0) + 1;
+        curr.orders = (curr.orders || 0) + (v.estadoComercial === 'cancelada' ? 0 : 1);
         const name = v.producto ? productDisplayClean(v.producto as any) : `#${v.productoId}`;
         const top = topProductMap.get(name) || { name, profit: 0 };
         top.profit += profit;
@@ -2044,7 +2217,7 @@ export class AnalyticsService {
         prev.income += income;
         prev.cost += cost;
         prev.profit += profit;
-        prev.orders = (prev.orders || 0) + 1;
+        prev.orders = (prev.orders || 0) + (v.estadoComercial === 'cancelada' ? 0 : 1);
       }
     }
 

@@ -3,6 +3,7 @@ import {
   PrimaryGeneratedColumn,
   Column,
   CreateDateColumn,
+  DeleteDateColumn,
   ManyToOne,
   JoinColumn,
   Index,
@@ -141,6 +142,11 @@ export class Gasto {
 
   @Column({ name: 'deuda_manual', type: 'jsonb', nullable: true })
   deudaManual?: { totalCentavos: number; pagos: Array<{ centavos: number; fecha: string }> } | null;
+
+  // Papelera de deudas manuales y préstamos: TypeORM oculta estas filas (el SQL directo debe
+  // filtrar deleted_at); se purgan a las 24 h.
+  @DeleteDateColumn({ name: 'deleted_at', type: 'timestamptz' })
+  deletedAt?: Date | null;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;

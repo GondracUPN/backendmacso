@@ -336,7 +336,7 @@ export class FinanzasService {
       `SELECT g.id, g.fecha, g.concepto, g.clasificacion_financiera AS clasificacion, g.venta_vinculada_id AS "ventaId",
               g.producto_vinculado_id AS "productoId", g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa
          FROM gastos g
-        WHERE g.clasificacion_financiera IN ('costo_directo', 'comision_venta')
+        WHERE g.deleted_at IS NULL AND g.clasificacion_financiera IN ('costo_directo', 'comision_venta')
           AND (g.venta_vinculada_id = ANY($1) OR (g.venta_vinculada_id IS NULL AND g.producto_vinculado_id = ANY($2)))`,
       [ventaIds, productoIds],
     );

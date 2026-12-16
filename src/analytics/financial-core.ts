@@ -34,7 +34,8 @@ export function saleCost(sale: Venta, products: Map<number, Producto>): number |
   const distribution = sale.distribucionStock?.length
     ? sale.distribucionStock
     : [{ productoId: sale.productoId, cantidad: sale.cantidad || 1 }];
-  let total = 0;
+  // Igual que en equipos: el precio devuelto al cliente suma y el costo recuperado al stock resta.
+  let total = money(sale.precioDevuelto) - money(sale.costoDevuelto);
   for (const row of distribution) {
     if (row.costoUnitario != null && Number.isFinite(Number(row.costoUnitario))) {
       total += Number(row.costoUnitario) * Number(row.cantidad || 0);
@@ -56,6 +57,31 @@ export function saleAmounts(sale: Venta, products: Map<number, Producto>) {
     income,
     cost,
     profit,
+    margin: profit != null && income > 0 ? roundMoney(profit / income * 100) : null,
+    markup: profit != null && cost != null && cost > 0 ? roundMoney(profit / cost * 100) : null,
+  };
+}
+
+/**
+ * Importes netos de devoluciones: ingreso = precio - devuelto al cliente; costo = costo - costo recuperado.
+ * La ganancia es la misma que con saleAmounts; solo cambia cómo se reparte entre ingreso y costo.
+ * Una venta cancelada por devolución total queda con ingreso 0 y, si el equipo no volvió al stock, con la pérdida.
+ */
+export function netSaleAmounts(sale: Venta, products: Map<number, Producto>) {
+  const refund = money(sale.precioDevuelto);
+  const income = roundMoney(money(sale.precioVenta) - refund);
+  const grossCost = saleCost(sale, products);
+  const cost = grossCost == null ? null : roundMoney(grossCost - refund);
+  const profit = cost == null ? null : roundMoney(income - cost);
+  const units = sale.estadoComercial === 'cancelada'
+    ? 0
+    : Math.max(0, Number(sale.cantidad || 1) - Number(sale.cantidadDevuelta || 0));
+  return {
+    income,
+    cost,
+    grossCost,
+    profit,
+    units,
     margin: profit != null && income > 0 ? roundMoney(profit / income * 100) : null,
     markup: profit != null && cost != null && cost > 0 ? roundMoney(profit / cost * 100) : null,
   };

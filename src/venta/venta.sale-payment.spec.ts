@@ -4,14 +4,16 @@ import { VentaService } from './venta.service';
 describe('cobro de venta del catálogo', () => {
   it('distingue deuda del cliente de efectivo por depositar usando la venta persistida', async () => {
     const ventaRepo = { find: jest.fn(async () => [
-      { id: 12, clienteId: 3, vendedor: 'Gonzalo' },
+      { id: 12, clienteId: 3, vendedor: 'Gonzalo', cliente: { id: 3, nombre: 'Maria' } },
       { id: 13, vendedor: 'Gonzalo (Jorge)' },
       { id: 14, vendedor: 'Gonzalo' },
     ]) };
     const service = new VentaService(ventaRepo as any, {} as any, {} as any, {} as any, {} as any);
     const rows = [12, 13, 14].map(saleId => ({ id: saleId, saleId, salePaymentType: 'cash' }));
     expect(await service.describirDeudasCliente(rows as any)).toEqual([
-      { ...rows[0], saleClientDebt: true }, { ...rows[1], saleClientDebt: true }, { ...rows[2], saleClientDebt: false },
+      { ...rows[0], saleClientDebt: true, saleClienteNombre: 'Maria' },
+      { ...rows[1], saleClientDebt: true, saleClienteNombre: 'Jorge' },
+      { ...rows[2], saleClientDebt: false, saleClienteNombre: null },
     ]);
     expect(ventaRepo.find).toHaveBeenCalledTimes(1);
     expect(await service.describirDeudasCliente([])).toEqual([]);

@@ -144,7 +144,7 @@ export class FinanzasAnalisisService {
       SELECT g.id, g.venta_vinculada_id AS "ventaId", g.producto_vinculado_id AS "productoId", g.clasificacion_financiera AS clasificacion,
              g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.fecha::text AS fecha
         FROM gastos g
-       WHERE g.clasificacion_financiera IN ('costo_directo', 'comision_venta')
+       WHERE g.deleted_at IS NULL AND g.clasificacion_financiera IN ('costo_directo', 'comision_venta')
          AND (g.venta_vinculada_id IS NOT NULL OR g.producto_vinculado_id IS NOT NULL)`);
     const reembolsos: any[] = await this.dataSource.query(`
       SELECT r.id, r.producto_id AS "productoId", r.estado, r.tipo_reclamo AS "tipoReclamo", r.moneda, r.tipo_cambio_compra AS "tipoCambioCompra",
@@ -370,7 +370,7 @@ export class FinanzasAnalisisService {
              g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.clasificacion_financiera AS clasificacion,
              g.notas, g.sale_id AS "saleId"
         FROM gastos g
-       WHERE g.fecha BETWEEN $1 AND $2 AND g.concepto <> $3`,
+       WHERE g.deleted_at IS NULL AND g.fecha BETWEEN $1 AND $2 AND g.concepto <> $3`,
       [f.from, f.to, DEUDA_MANUAL],
     );
     const esCobroAutomatico = (g: any) =>
@@ -1072,7 +1072,7 @@ export class FinanzasAnalisisService {
       SELECT g.tarjeta, g.metodo_pago AS "metodoPago", g.concepto,
              sum(COALESCE(g.monto_pen, CASE WHEN g.moneda = 'USD' THEN g.monto * COALESCE(g.tasa_usd_pen, 0) ELSE g.monto END)) AS total
         FROM gastos g
-       WHERE g.sale_id IS NULL AND COALESCE(g.notas, '') NOT LIKE '\\_\\_SALE\\_%' AND COALESCE(g.notas, '') NOT LIKE '\\_\\_REFUND\\_\\_%'
+       WHERE g.deleted_at IS NULL AND g.sale_id IS NULL AND COALESCE(g.notas, '') NOT LIKE '\\_\\_SALE\\_%' AND COALESCE(g.notas, '') NOT LIKE '\\_\\_REFUND\\_\\_%'
          AND g.metodo_pago = 'debito'
        GROUP BY 1, 2, 3`);
     for (const g of gastos) {

@@ -83,6 +83,17 @@ export class GastosController {
     return (await this.ventaService.describirDeudasCliente([saved]))[0];
   }
 
+  // Cada usuario ve las suyas; el admin, las de todos con su dueño.
+  @Get('deudas/eliminadas')
+  findDeudasEliminadas(@CurrentUser() user: JwtUserPayload) {
+    return this.svc.findDeudasEliminadas(user.userId, user.role);
+  }
+
+  @Post('deudas/:id/restaurar')
+  restaurarDeuda(@CurrentUser() user: JwtUserPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.restaurarDeuda(user.userId, user.role, id);
+  }
+
   @Post('deudas')
   createDeudaManual(@CurrentUser() user: JwtUserPayload, @Body() dto: CrearDeudaManualDto, @Query('userId') userId?: string) {
     return this.svc.createDeudaManual(user.userId, user.role, dto, userId ? Number(userId) : undefined);

@@ -3,7 +3,7 @@ import { LOAN_PAYMENT_CONCEPT } from '../schedules/loan-payment';
 ﻿import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConflictException } from '@nestjs/common';
-import { In, Repository } from 'typeorm';
+import { In, LessThanOrEqual, MoreThan, Repository } from 'typeorm';
 import { Gasto } from './entities/gasto.entity';
 import { GastoBudget } from './entities/gasto-budget.entity';
 import { BolsaInvestment } from './entities/bolsa-investment.entity';
@@ -17,7 +17,7 @@ import { CatalogService } from '../catalog/catalog.service';
 import { validarVinculos } from '../finanzas/finanzas-vinculos';
 import { CreateDevolucionPrestamoDto, CreatePrestamoClienteDto } from './dto/prestamo-cliente.dto';
 import { CrearDeudaManualDto, PagoDeudaManualDto } from './dto/deuda-manual.dto';
-import { DEUDA_MANUAL } from './deuda-manual';
+import { DEUDA_MANUAL, DEUDA_RECUPERABLE_MS } from './deuda-manual';
 import { DEVOLUCION_PRESTAMO_CONCEPT, PRESTAMO_BANCOS, PRESTAMO_CLIENTE_CONCEPT, PRESTAMO_CLIENTE_CONCEPTS, isPrestamoClienteConcept, isPrestamoClientePrincipal, toMoneyCents } from './prestamo-cliente';
 import { User } from '../auth/entities/user.entity';
 
@@ -494,9 +494,63 @@ export class GastosService {
       const row = await repo.findOne({ where: { id, concepto: DEUDA_MANUAL }, lock: { mode: 'pessimistic_write' } });
       if (!row?.deudaManual) throw new NotFoundException('Deuda no encontrada.');
       if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
-      await repo.remove(row);
+      row.deletedAt = new Date();
+      await repo.save(row);
       return { ok: true };
     });
+  }
+
+  private limiteRecuperacion() {
+    return new Date(Date.now() - DEUDA_RECUPERABLE_MS);
+  }
+
+  /** Papelera de D.Extra: deudas manuales y préstamos (con sus devoluciones). */
+  async findDeudasEliminadas(userId: number, role: Role) {
+    const rows = await this.repo.find({
+      where: { deletedAt: MoreThan(this.limiteRecuperacion()), ...(role === 'admin' ? {} : { userId }) },
+      withDeleted: true, relations: { user: true }, order: { deletedAt: 'DESC' },
+    });
+    const devuelto = new Map<number, number>();
+    for (const row of rows) {
+      if (row.concepto !== DEVOLUCION_PRESTAMO_CONCEPT || !row.prestamoId) continue;
+      devuelto.set(row.prestamoId, (devuelto.get(row.prestamoId) ?? 0) + toMoneyCents(row.monto));
+    }
+    // Forma explícita: la relación de usuario incluye datos que no deben salir por la API.
+    return rows.filter((row) => row.deletedAt && row.concepto !== DEVOLUCION_PRESTAMO_CONCEPT).map((row) => ({
+      id: row.id, tipo: row.deudaManual ? 'deuda' : 'prestamo', persona: row.prestamoPersona ?? null,
+      userId: row.userId, username: row.user?.username ?? null, moneda: row.moneda, fecha: row.fecha,
+      totalCentavos: row.deudaManual?.totalCentavos ?? toMoneyCents(row.monto),
+      pagadoCentavos: row.deudaManual
+        ? row.deudaManual.pagos.reduce((sum, pago) => sum + pago.centavos, 0) : devuelto.get(row.id) ?? 0,
+      expiraAt: new Date(row.deletedAt!.getTime() + DEUDA_RECUPERABLE_MS),
+    }));
+  }
+
+  async restaurarDeuda(userId: number, role: Role, id: number) {
+    return this.repo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(Gasto);
+      const row = await repo.findOne({
+        where: { id, deletedAt: MoreThan(this.limiteRecuperacion()) },
+        withDeleted: true, lock: { mode: 'pessimistic_write' },
+      });
+      if (!row || row.concepto === DEVOLUCION_PRESTAMO_CONCEPT) {
+        throw new NotFoundException('La deuda o el préstamo no existe o ya venció el plazo de 24 horas para restaurarlo.');
+      }
+      if (role !== 'admin' && row.userId !== userId) throw new ForbiddenException('No autorizado');
+      const devoluciones = row.deudaManual ? [] : await repo.find({
+        where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT }, withDeleted: true,
+      });
+      for (const item of [row, ...devoluciones]) item.deletedAt = null;
+      await repo.save([row, ...devoluciones]);
+      return row;
+    });
+  }
+
+  async purgarDeudasEliminadas() {
+    const vencidas = { deletedAt: LessThanOrEqual(this.limiteRecuperacion()) };
+    // Un DELETE vacío también invalidaría la caché de la aplicación.
+    if (!(await this.repo.exists({ where: vencidas, withDeleted: true }))) return;
+    await this.repo.delete(vencidas);
   }
 
   private assertValidDate(fecha: string) {
@@ -616,9 +670,11 @@ export class GastosService {
         throw new NotFoundException('Préstamo no encontrado');
       }
       if (role !== 'admin' && loan.userId !== userId) throw new ForbiddenException('No autorizado');
-      const returns = await repo.count({ where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT } });
-      if (returns > 0) throw new BadRequestException('Anula primero las devoluciones registradas de este préstamo.');
-      await repo.remove(loan);
+      // Van juntos a la papelera: una devolución sin su préstamo seguiría sumando al banco.
+      const rows = [loan, ...await repo.find({ where: { prestamoId: id, concepto: DEVOLUCION_PRESTAMO_CONCEPT } })];
+      const deletedAt = new Date();
+      for (const row of rows) row.deletedAt = deletedAt;
+      await repo.save(rows);
       return { ok: true };
     });
   }

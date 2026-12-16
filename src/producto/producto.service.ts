@@ -138,10 +138,15 @@ export class ProductoService {
   private loteAccessoryCode: number | null | undefined;
 
   async create(data: CreateProductoDto): Promise<Producto> {
+    const compraLima = data.compraLima === true;
+    if (compraLima && (!data.valor || !Number.isFinite(data.valor.valorProducto) || data.valor.valorProducto < 0)) {
+      throw new BadRequestException('Ingresa el precio de la compra en soles.');
+    }
+    if (compraLima && data.vincularCon) throw new BadRequestException('Una compra en Lima no se vincula a envíos.');
     if (data.soloInventario && !isAccessoryStock(data.tipo)) {
       throw new BadRequestException('Solo los accesorios pueden quedar exclusivamente en Inventario.');
     }
-    if (isAccessoryStock(data.tipo) && !this.referenceTransaction && !this.loteTransaction && this.productoRepo.manager) {
+    if ((compraLima || isAccessoryStock(data.tipo)) && !this.referenceTransaction && !this.loteTransaction && this.productoRepo.manager) {
       return this.productoRepo.manager.transaction((em) => this.conManager(em).create(data));
     }
     if (isAccessoryStock(data.tipo) && this.productoRepo.manager) {
@@ -177,15 +182,17 @@ export class ProductoService {
     // 2) Guardar valor (con cÃ¡lculos)
     let valor: ProductoValor | null = null;
     if (data.valor) {
-      const { valorProducto, valorDec, peso, fechaCompra } = data.valor;
-      const monedaCompra = String((data.valor as any).monedaCompra || 'USD').toUpperCase() === 'PEN' ? 'PEN' : 'USD';
+      const { valorProducto, fechaCompra } = data.valor;
+      const valorDec = compraLima ? 0 : data.valor.valorDec;
+      const peso = compraLima ? 0 : data.valor.peso;
+      const monedaCompra = compraLima || String(data.valor.monedaCompra || 'USD').toUpperCase() === 'PEN' ? 'PEN' : 'USD';
       const purchaseRate = isAccessoryStock(data.tipo) && data.soloInventario && !data.referenciaId
         ? 3.7 : Number(data.valor.tipoCambioCompra ?? 3.7);
       const valorSoles = monedaCompra === 'PEN'
         ? Number(Number(valorProducto).toFixed(2))
         : Number((valorProducto * purchaseRate).toFixed(2));
       const costoEnvioInformado = Number((data.valor as any).costoEnvio);
-      const costoEnvio = Number.isFinite(costoEnvioInformado)
+      const costoEnvio = compraLima ? 0 : Number.isFinite(costoEnvioInformado)
         ? costoEnvioInformado
         : this.getCostoEnvio(peso, valorDec, fechaCompra);
       const costoTotal = Number((valorSoles + costoEnvio).toFixed(2));
@@ -231,6 +238,7 @@ export class ProductoService {
       referenciaId: data.referenciaId ?? null,
       empaqueAccesorio: accessoryStock ? accessoryPackagingFor(data.estado, data.detalle, data.empaqueAccesorio) : null,
       soloInventario: !!data.soloInventario,
+      ...(compraLima ? { origen: 'compra_lima' } : {}),
       envioGrupoId: envioGrupoId || null,
       detalle: detalle || undefined,
       valor: valor || undefined,
@@ -265,7 +273,9 @@ export class ProductoService {
     }
     if (!data.soloInventario) {
       await this.trackingRepo.save(
-        this.trackingRepo.create({ productoId: savedProducto.id, estado: 'comprado_sin_tracking' }),
+        this.trackingRepo.create(compraLima
+          ? { productoId: savedProducto.id, estado: 'recogido', fechaRecogido: data.valor!.fechaCompra }
+          : { productoId: savedProducto.id, estado: 'comprado_sin_tracking' }),
       );
     }
     if (envioGrupoId) {
@@ -300,6 +310,9 @@ export class ProductoService {
   }
 
   async createLote(data: CreateProductoLoteDto): Promise<Producto[]> {
+    if (data.producto.compraLima && (data.casillero || data.vincularTodos)) {
+      throw new BadRequestException('Las compras en Lima no usan casillero ni envío compartido.');
+    }
     if (!this.loteTransaction && this.productoRepo.manager) {
       return this.productoRepo.manager.transaction(async (manager) => {
         const scoped = new ProductoService(manager.getRepository(Producto), manager.getRepository(ProductoDetalle),
@@ -499,6 +512,7 @@ export class ProductoService {
     if (!producto) {
       throw new NotFoundException(`Producto con id ${id} no encontrado`);
     }
+    if (producto.origen === 'compra_lima') throw new BadRequestException('Una compra en Lima no usa casillero.');
     producto.despachoCasillero = true;
     producto.despachoCasilleroAt = new Date();
     await this.productoRepo.save(producto);
@@ -617,6 +631,15 @@ export class ProductoService {
     });
     if (!producto) {
       throw new NotFoundException(`Producto con id ${id} no encontrado`);
+    }
+    const compraLima = producto.origen === 'compra_lima';
+    if (compraLima) {
+      const valor = dto.valor;
+      if (dto.vincularCon || dto.recalcularEnvio || (valor?.monedaCompra && valor.monedaCompra !== 'PEN') ||
+        [valor?.peso, valor?.valorDec, valor?.costoEnvio, valor?.costoEnvioProrrateado].some((value) => value != null && value !== 0)) {
+        throw new BadRequestException('Una compra en Lima solo tiene costo de producto en soles.');
+      }
+      if (valor?.valorProducto != null && valor.valorProducto < 0) throw new BadRequestException('Ingresa un precio válido en soles.');
     }
     const cambiaTipoStock = dto.tipo !== undefined && isAccessoryStock(dto.tipo) !== isAccessoryStock(producto.tipo);
     const tocaAccesorios = isAccessoryStock(producto.tipo) || cambiaTipoStock;
@@ -783,7 +806,7 @@ export class ProductoService {
       v.valorSoles = v.monedaCompra === 'PEN'
         ? Number(Number(v.valorProducto).toFixed(2))
         : Number((v.valorProducto * purchaseRate).toFixed(2));
-      v.costoEnvio = manualCostoEnvio ?? (recalcularDesdeTarifa || v.costoEnvio == null
+      v.costoEnvio = compraLima ? 0 : manualCostoEnvio ?? (recalcularDesdeTarifa || v.costoEnvio == null
         ? this.getCostoEnvio(v.peso, v.valorDec, v.fechaCompra)
         : Number(v.costoEnvio));
       v.costoTotal = Number((v.valorSoles + v.costoEnvio).toFixed(2));
@@ -858,6 +881,7 @@ export class ProductoService {
   async cotizarEnvio(id: number, dto: CotizarEnvioProductoDto) {
     const producto = await this.productoRepo.findOne({ where: { id }, relations: ['valor'] });
     if (!producto?.valor) throw new NotFoundException(`Producto con id ${id} no encontrado`);
+    if (producto.origen === 'compra_lima') return { costoEnvio: 0, costoEnvioProrrateado: 0 };
     const costoEnvio = this.getCostoEnvio(dto.peso, dto.valorDec, dto.fechaCompra);
     if (!producto.envioGrupoId) return { costoEnvio, costoEnvioProrrateado: costoEnvio };
 
@@ -916,6 +940,7 @@ export class ProductoService {
       relations: ['valor'],
     });
     const afectados = productos.filter((producto) => {
+      if (producto.origen === 'compra_lima') return false;
       const fecha = this.getFechaCompraIso(producto.valor?.fechaCompra);
       return !!fecha && fecha > cutoffDate;
     });
@@ -1071,6 +1096,7 @@ export class ProductoService {
   }
 
   private isLinkable(prod: any): boolean {
+    if (prod.origen === 'compra_lima') return false;
     const estado = this.getUltimoTrackingEstado(prod);
     return ['comprado_sin_tracking', 'comprado_en_camino', 'en_eshopex'].includes(estado);
   }
@@ -1324,7 +1350,7 @@ export class ProductoService {
       if (estado === 'recogido' && !vendidosSet.has(p.id) && !reservados.has(p.id)) disponible += 1;
 
       const v: any = p.valor || {};
-      totalGastadoUsd += Number(v.valorProducto ?? 0) || 0;
+      if (v.monedaCompra !== 'PEN') totalGastadoUsd += Number(v.valorProducto ?? 0) || 0;
       totalEnvioPen += Number(v.costoEnvio ?? 0) || 0;
       totalDecUsd += Number(v.valorDec ?? 0) || 0;
       totalCostoPen += Number(v.costoTotal ?? 0) || 0;
@@ -1563,7 +1589,7 @@ export class ProductoService {
     );
   }
 
-  async findPendientesCatalogo(includeAlreadySent = false): Promise<Producto[]> {
+  async findPendientesCatalogo(includeAlreadySent = false, showLocalPending = false) {
     const ventasMin = await this.ventaRepo.find({ select: { productoId: true } as any, where: { estadoComercial: Not('cancelada') } });
     const vendidosSet = new Set<number>(ventasMin.map((v: any) => v.productoId));
     const productos = await this.productoRepo.find({
@@ -1573,27 +1599,27 @@ export class ProductoService {
       relations: ['detalle', 'valor', 'tracking', 'accesoriosStock'],
       order: { id: 'DESC' },
     });
-    const fichasListas = productos.length
+    const candidatos = productos.filter((producto) => !producto.soloInventario && !isAccessoryStock(producto.tipo)
+      && !producto.archivadoAt && !['perdido', 'cancelado', 'no_comercializable'].includes(producto.cierreMotivo || '')
+      && !vendidosSet.has(producto.id)
+      && (producto.origen === 'compra_lima' || this.getUltimoTrackingEstado(producto) === 'recogido'));
+    const fichas = candidatos.length
       ? await this.inventarioRepo.find({
-          where: {
-            productoId: In(productos.map((producto) => producto.id)),
-            enAlmacen: true,
-            fotosTomadas: true,
-          },
-          select: { productoId: true } as any,
+          where: { productoId: In(candidatos.map((producto) => producto.id)) },
+          select: { productoId: true, enAlmacen: true, fotosTomadas: true },
         })
       : [];
-    const productosListos = new Set(fichasListas.map((ficha) => ficha.productoId));
-
-    return productos
-      .filter((producto) => !producto.soloInventario)
-      .filter((producto) => !isAccessoryStock(producto.tipo))
-      .filter((producto) => isAccessoryStock(producto.tipo)
-        ? Number(producto.stockActual || 0) > 0
-        : !vendidosSet.has(producto.id))
-      .filter((producto) => isAccessoryStock(producto.tipo) || this.getUltimoTrackingEstado(producto) === 'recogido')
-      .filter((producto) => productosListos.has(producto.id))
-      .map((producto) => this.applyProrrateadoView(producto));
+    const fichasPorProducto = new Map(fichas.map((ficha) => [ficha.productoId, ficha]));
+    return candidatos.flatMap((producto) => {
+      const ficha = fichasPorProducto.get(producto.id);
+      if (ficha?.enAlmacen && ficha.fotosTomadas) return [this.applyProrrateadoView(producto)];
+      if (!showLocalPending || producto.origen !== 'compra_lima') return [];
+      const catalogoFaltantes = [
+        ...(!ficha?.enAlmacen ? ['confirmar almacén'] : []),
+        ...(!ficha?.fotosTomadas ? ['terminar las fotos'] : []),
+      ];
+      return [{ ...this.applyProrrateadoView(producto), catalogoFaltantes }];
+    });
   }
 
   async syncDisponiblesConCatalogo(recalculateExisting = false) {
