@@ -1503,6 +1503,12 @@ suite('Reclamos y saldos: PostgreSQL aislado', () => {
       // 40 USD x 3.50 = S/140.
       expect(await ds.getRepository(Venta).findOneBy({ id: nueva.id })).toMatchObject({ costoDevuelto: '140.00', precioDevuelto: '0.00' });
       expect(await ds.getRepository(Reembolso).findOneBy({ id: r.id })).toMatchObject({ tipoCambioCompra: '3.5000', costoOriginal: '140.00' });
+      // Al corregir el TC de la venta, los mismos 40 USD se valorizan al TC nuevo.
+      await servicioVentas().update(nueva.id, { tipoCambio: 3.4 } as any);
+      expect(await ds.getRepository(Venta).findOneBy({ id: nueva.id })).toMatchObject({ costoDevuelto: '136.00' });
+      expect(await ds.getRepository(Reembolso).findOneBy({ id: r.id })).toMatchObject({ tipoCambioCompra: '3.4000', costoOriginal: '136.00' });
+      await fin.eventoReembolso(r.id, { tipo: 'anulacion', fecha: '2026-11-16', idempotencyKey: key() } as any, userId);
+      expect(await ds.getRepository(Venta).findOneBy({ id: nueva.id })).toMatchObject({ costoDevuelto: '0.00' });
     });
 
     it('valida monto devuelto y exige una venta de cliente para el saldo', async () => {

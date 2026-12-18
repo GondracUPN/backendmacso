@@ -132,7 +132,7 @@ export class AccesoriosService {
         const lot = await products.create({ tipo: 'accesorios', estado: reference.estado, referenciaId: reference.id, vendedor: dto.comprador,
           soloInventario: dto.tipo === 'local', cantidad: line.cantidad,
           detalle: { modelo: reference.modelo, gama: reference.categoria, generacion: reference.generacion, descripcionOtro: reference.variante,
-            modelosCompatibles: reference.compatibilidad ? [reference.compatibilidad] : [] },
+            ...(reference.compatibilidad ? { modelosCompatibles: [reference.compatibilidad] } : {}) },
           valor: { valorProducto: +(line.costoUnitario * line.cantidad).toFixed(2), valorDec: 0, peso: 0, fechaCompra: dto.fechaCompra,
             costoEnvio: 0, monedaCompra: dto.moneda, tipoCambioCompra: dto.moneda === 'USD' ? dto.tipoCambioCompra : undefined } });
         created.push(lot.id);

@@ -145,3 +145,7 @@ Perdidos/Re: los productos con `cierreMotivo` perdido/cancelado/no_comercializab
 ### Ganancia real con devolución parcial
 
 Al emitir el reclamo parcial, si el producto tiene venta vigente: `venta.costoDevuelto += monto devuelto × TC de la venta` (baja el costo; sin venta se valoriza a 3.7 y al vender se recalcula con el TC de esa venta) y `venta.precioDevuelto += saldo al cliente` (baja el ingreso). Si aún no se vendió, se aplica al registrar la venta (`aplicarReclamosParcialesPendientes`). El ajuste aplicado queda en `reversionReclamo.ajusteVenta` y se retira al anular el reclamo (`finanzas/reclamo-ajuste-venta.ts`). Los reportes lo reflejan: listado de ventas (ganancia y costo vendido), `saleCost` de Análisis (costo neto de equipos) y Ganancias. Límite: si la venta no estaba pagada del todo, el saldo a favor y la reducción del precio benefician dos veces al cliente; en ese caso conviene no darle saldo.
+
+### Costo neto en Productos y calculadora
+
+`GET /productos` e `GET /inventario` entregan `reembolsoParcial: { usd }` por producto (reclamos parciales no anulados). Primero se resta en dólares y recién después se aplica el TC vigente: `(valorProducto − reembolso) × TC + envío`. El TC es `valorSoles / valorProducto`, que la venta reescribe con el suyo. `producto_valor` queda bruto a propósito: la ganancia ya resta `venta.costoDevuelto` y bajarlo lo descontaría dos veces. Si se edita el TC de la venta, `revalorizarReclamosParciales` recalcula `costoDevuelto` a ese TC.

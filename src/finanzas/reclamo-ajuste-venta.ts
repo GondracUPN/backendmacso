@@ -76,3 +76,56 @@ export async function aplicarReclamosParcialesPendientes(m: EntityManager, produ
   for (const r of reclamos) if (await aplicarReclamoParcialAVenta(m, r, venta)) aplicados++;
   return aplicados;
 }
+
+/** Al cambiar el TC de la venta, el reembolso en USD ya aplicado se vuelve a valorizar a ese TC. */
+export async function revalorizarReclamosParciales(m: EntityManager, productoId: number, venta: VentaTc) {
+  const aplicados = await m.query(
+    `SELECT id FROM reembolsos WHERE producto_id=$1 AND tipo_reclamo IN (${SQL_TIPOS_RECLAMO_PARCIAL}) AND estado<>'anulado'
+       AND (reversion_reclamo->'ajusteVenta'->>'ventaId')::int=$2 ORDER BY id FOR UPDATE`,
+    [productoId, venta.id],
+  );
+  if (!Array.isArray(aplicados) || !aplicados.length) return false;
+  const tc = tcReclamoParcial(venta);
+  const repo = m.getRepository(Reembolso);
+  for (const { id } of aplicados) {
+    const r = await repo.findOneByOrFail({ id: Number(id) });
+    const ajuste = r.reversionReclamo!.ajusteVenta!;
+    const costoCents = Math.round(toCents(r.montoReclamado) * tc);
+    await m.query(
+      `UPDATE venta SET "costoDevuelto"=GREATEST(0,COALESCE("costoDevuelto",0)+$2::numeric) WHERE id=$1`,
+      [venta.id, fromCents(costoCents - ajuste.costoCents).toFixed(2)],
+    );
+    r.tipoCambioCompra = tc.toFixed(4);
+    r.costoOriginal = fromCents(costoCents).toFixed(2);
+    r.reversionReclamo = { ...r.reversionReclamo!, ajusteVenta: { ...ajuste, costoCents } };
+    await repo.save(r);
+  }
+  return true;
+}
+
+/**
+ * Compra neta: el reembolso se resta en USD y recién después se aplica el TC vigente del producto
+ * (valorSoles / valorProducto; la venta lo reescribe con su propio TC).
+ */
+export function reembolsoEnSoles(valor: { valorProducto?: unknown; valorSoles?: unknown } | null | undefined, usd: number) {
+  const base = Number(valor?.valorProducto) || 0;
+  const tc = base > 0 && Number(valor?.valorSoles) > 0 ? Number(valor!.valorSoles) / base : TC_GENERAL_RECLAMO;
+  return fromCents(Math.round(toCents(usd) * tc));
+}
+
+/**
+ * USD devueltos por producto (reclamos parciales no anulados).
+ * Es informativo: `valor.costoTotal` sigue bruto porque la ganancia de la venta ya resta este importe.
+ */
+export async function reembolsosParcialesPorProducto(m: EntityManager, ids: number[]) {
+  const porProducto = new Map<number, { usd: number }>();
+  if (!m || !ids.length) return porProducto;
+  const rows: Array<{ producto_id: number; usd: string }> = await m.query(
+    `SELECT producto_id, SUM(monto_reclamado) AS usd FROM reembolsos
+     WHERE producto_id = ANY($1::int[]) AND tipo_reclamo IN (${SQL_TIPOS_RECLAMO_PARCIAL}) AND estado<>'anulado'
+     GROUP BY producto_id`,
+    [ids],
+  );
+  for (const r of rows) porProducto.set(Number(r.producto_id), { usd: Number(r.usd) });
+  return porProducto;
+}

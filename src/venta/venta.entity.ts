@@ -45,6 +45,11 @@ export class Venta {
   @Column('decimal', { precision: 10, scale: 4, nullable: true })
   tipoCambioRenato?: number | null;
 
+  // Venta de ambos: soles que pasan de la mitad de Renato a la de Gonzalo (negativo, al revés).
+  // Mueve la ganancia de cada uno sin cambiar sus costos ni el total de la venta.
+  @Column('decimal', { precision: 12, scale: 2, default: 0 })
+  ajusteRepartoGonzalo: number;
+
   @Column({ type: 'date' })
   fechaVenta: string; // YYYY-MM-DD
 

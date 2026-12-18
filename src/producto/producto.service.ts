@@ -4,6 +4,7 @@ import { AccesorioReferencia } from '../accesorios/accesorio-referencia.entity';
 import { EntityManager } from 'typeorm';
 import { appCacheKey, invalidateProductos } from '../common/app-cache';
 import { reservaActivaSql, ventaActivaSql } from '../venta/estado-comercial';
+import { reembolsoEnSoles, reembolsosParcialesPorProducto } from '../finanzas/reclamo-ajuste-venta';
 ﻿import { Injectable, NotFoundException, Inject, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -124,6 +125,25 @@ export class ProductoService {
     if (errors.length) throw new BadRequestException(errors.join(' '));
   }
 
+  /**
+   * Apple Pencil, Magic Keyboard…: completa los iPad compatibles desde el nombre. Nunca pisa una selección propia:
+   * al crear solo si no se envió lista; al renombrar, solo si la lista estaba vacía o era la sugerida para el nombre anterior.
+   */
+  private async completarCompatibilidad(detalle: Record<string, any>, previo?: Record<string, any> | null) {
+    if (!this.appleCatalog) return;
+    if (!previo) {
+      if (detalle.modelosCompatibles !== undefined) return;
+    } else {
+      if (detalle.modelo === undefined || detalle.modelo === previo.modelo) return;
+      const clave = (lista?: string[] | null) => [...(lista || [])].sort().join('|');
+      const anterior = clave(previo.modelosCompatibles);
+      if (detalle.modelosCompatibles !== undefined && clave(detalle.modelosCompatibles) !== anterior) return;
+      if (anterior && anterior !== clave(await this.appleCatalog.accessorySuggestion(previo.modelo))) return;
+    }
+    const modelos = await this.appleCatalog.accessorySuggestion(detalle.modelo);
+    if (modelos.length || previo?.modelosCompatibles?.length) detalle.modelosCompatibles = modelos;
+  }
+
   private buildListCacheKey(estatus?: string | null): string {
     const normalized = normalizeEstado(estatus);
     return appCacheKey(this.cache, `productos:list:${normalized || 'all'}`);
@@ -167,6 +187,7 @@ export class ProductoService {
       delete rawDetalle['tama\u00f1o'];
     }
     await this.assertDetalleCatalogo(data.tipo, rawDetalle);
+    if (rawDetalle && isAccessoryStock(data.tipo)) await this.completarCompatibilidad(rawDetalle);
 
     const accessoryDisplayCode = isAccessoryStock(data.tipo)
       ? (this.loteAccessoryCode !== undefined ? this.loteAccessoryCode : await this.findAccessoryDisplayCode(data))
@@ -437,9 +458,10 @@ export class ProductoService {
       throw e;
     }
 
+    const reembolsos = await reembolsosParcialesPorProducto(this.productoRepo.manager, items.map((p) => p.id));
     // Normalizar detalle y accesorios antes de retornar
     items = items.map((p) => {
-      const prod = { ...p } as any;
+      const prod = { ...p, reembolsoParcial: reembolsos.get(p.id) ?? null } as any;
       const det: any = prod.detalle || {};
       // Asegura clave ASCII 'tamano' (no mueve el valor en DB, solo en la respuesta)
       const tam = det.tamano ?? det.tamanio ?? det['tamaño'];
@@ -778,6 +800,7 @@ export class ProductoService {
         delete d.tamanio;
         delete d['tama\u00f1o'];
       }
+      if (isAccessoryStock(producto.tipo)) await this.completarCompatibilidad(d, producto.detalle);
       Object.assign(producto.detalle, d);
       await this.detalleRepo.save(producto.detalle);
     }
@@ -874,6 +897,7 @@ export class ProductoService {
       where: { id },
       relations: ['detalle', 'valor', 'tracking'],
     });
+    (updated as any).reembolsoParcial = (await reembolsosParcialesPorProducto(this.productoRepo.manager, [id])).get(id) ?? null;
     await this.invalidateListCache();
     return this.applyProrrateadoView(updated);
   }
@@ -1317,6 +1341,7 @@ export class ProductoService {
     const reservedRows = await this.productoRepo.createQueryBuilder('p').select('p.id', 'id')
       .where(`EXISTS (SELECT 1 FROM venta_adelanto va WHERE va."productoId" = p.id AND ${reservaActivaSql()})`).getRawMany();
     const reservados = new Set(reservedRows.map((row: any) => Number(row.id)));
+    const reembolsos = await reembolsosParcialesPorProducto(this.productoRepo.manager, productos.map((p) => p.id));
     let total = 0;
     let sinTracking = 0;
     let enCamino = 0;
@@ -1350,10 +1375,11 @@ export class ProductoService {
       if (estado === 'recogido' && !vendidosSet.has(p.id) && !reservados.has(p.id)) disponible += 1;
 
       const v: any = p.valor || {};
-      if (v.monedaCompra !== 'PEN') totalGastadoUsd += Number(v.valorProducto ?? 0) || 0;
+      const reembolsoUsd = reembolsos.get(p.id)?.usd ?? 0;
+      if (v.monedaCompra !== 'PEN') totalGastadoUsd += (Number(v.valorProducto ?? 0) || 0) - reembolsoUsd;
       totalEnvioPen += Number(v.costoEnvio ?? 0) || 0;
       totalDecUsd += Number(v.valorDec ?? 0) || 0;
-      totalCostoPen += Number(v.costoTotal ?? 0) || 0;
+      totalCostoPen += Math.max(0, (Number(v.costoTotal ?? 0) || 0) - (reembolsoUsd ? reembolsoEnSoles(v, reembolsoUsd) : 0));
     }
 
     const totalVentaPen = Number((sumVentaRaw as any)?.s ?? 0);

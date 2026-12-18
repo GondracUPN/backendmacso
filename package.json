@@ -26,6 +26,7 @@
     "migration:revert": "npm run typeorm -- migration:revert",
     "finanzas:backfill": "ts-node -r tsconfig-paths/register src/scripts/finanzas-backfill.ts",
     "backfill:adelanto-income": "ts-node -r tsconfig-paths/register src/scripts/backfill-adelanto-income.ts",
+    "backfill:compatibilidad-accesorios": "ts-node -r tsconfig-paths/register src/scripts/backfill-compatibilidad-accesorios.ts",
     "start:deploy": "npm run typeorm -- migration:run && npm run start:prod",
     "apple-catalog:coverage": "ts-node -r tsconfig-paths/register src/scripts/apple-catalog-coverage.ts",
     "apple-catalog:baseline": "node tools/build-appledb-baseline.cjs",

@@ -810,6 +810,41 @@ describe('ProductoService', () => {
     expect(r.gananciaPen).toBe(200);
   });
 
+  it('entrega el reembolso parcial aparte, sin alterar el costo bruto, y lo resta del costo del resumen', async () => {
+    const query = jest.fn(async () => [{ producto_id: 7, usd: '100.00' }]);
+    (productoRepo as any).manager = { query };
+    const items = () => [7, 8].map((id) => ({ id, tipo: 'macbook', tracking: [],
+      valor: { valorProducto: 1329, valorSoles: 4917.3, costoEnvio: 123.57, costoTotal: 5040.87 } }));
+    const qb: any = { getMany: async () => items(), getRawMany: async () => [], getRawOne: async () => ({ s: 0 }) };
+    for (const method of ['leftJoinAndSelect', 'innerJoin', 'select', 'where', 'andWhere', 'orderBy']) qb[method] = () => qb;
+    productoRepo.createQueryBuilder.mockReturnValue(qb);
+    ventaRepo.createQueryBuilder.mockReturnValue(qb);
+    productoRepo.find.mockResolvedValue(items());
+    ventaRepo.find.mockResolvedValue([]);
+
+    const lista: any[] = await service.findAll();
+    expect(lista[0]).toMatchObject({ reembolsoParcial: { usd: 100 }, valor: { costoTotal: 5040.87 } });
+    expect(lista[1].reembolsoParcial).toBeNull();
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("estado<>'anulado'"), [[7, 8]]);
+    const resumen = await service.resumen();
+    expect(resumen.totalCostoPen).toBeCloseTo(5040.87 * 2 - 370, 2);
+    expect(resumen.totalGastadoUsd).toBe(1329 * 2 - 100);
+  });
+
+  it('completa la compatibilidad de un accesorio Apple sin pisar la elegida por el usuario', async () => {
+    const sugerencias: Record<string, string[]> = { 'Apple Pencil Pro': ['iPad Pro 11″ (M4)'], 'Apple Pencil 2': ['iPad mini (6.ª generación)'] };
+    (service as any).appleCatalog = { accessorySuggestion: async (nombre: string) => sugerencias[nombre] || [] };
+    const completar = async (detalle: any, previo?: any) => { await (service as any).completarCompatibilidad(detalle, previo); return detalle.modelosCompatibles; };
+    expect(await completar({ modelo: 'Apple Pencil Pro' })).toEqual(sugerencias['Apple Pencil Pro']);
+    expect(await completar({ modelo: 'Apple Pencil Pro', modelosCompatibles: [] })).toEqual([]);
+    expect(await completar({ modelo: 'Cable' })).toBeUndefined();
+    const auto = { modelo: 'Apple Pencil Pro', modelosCompatibles: sugerencias['Apple Pencil Pro'] };
+    expect(await completar({ ...auto, modelo: 'Apple Pencil 2' }, auto)).toEqual(sugerencias['Apple Pencil 2']);
+    expect(await completar({ ...auto, modelo: 'Cable' }, auto)).toEqual([]);
+    const manual = { modelo: 'Apple Pencil Pro', modelosCompatibles: ['iPad (A16)'] };
+    expect(await completar({ ...manual, modelo: 'Apple Pencil 2' }, manual)).toEqual(['iPad (A16)']);
+  });
+
   it('reconoce el año de compra y solo acepta años válidos', () => {
     expect(purchaseYearOf('2025-12-31')).toBe('2025');
     expect(purchaseYearOf(new Date(2026, 0, 1))).toBe('2026');

@@ -23,6 +23,11 @@ export class AppleCatalogController {
     return this.svc.accessoryCompatibility();
   }
 
+  @Get('accessory-suggestion')
+  async accessorySuggestion(@Query('nombre') nombre?: string) {
+    return { modelos: await this.svc.accessorySuggestion(String(nombre || '').slice(0, 300)) };
+  }
+
   @Get('models')
   search(@Query('q') q?: string, @Query('tipo') tipo?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     return this.svc.search({ q, tipo, page: Number(page), pageSize: Number(pageSize) });

@@ -1,4 +1,5 @@
 import { reservaActivaSql, ventaActivaSql } from '../venta/estado-comercial';
+import { reembolsosParcialesPorProducto } from '../finanzas/reclamo-ajuste-venta';
 import {
   BadRequestException,
   ConflictException,
@@ -85,10 +86,12 @@ export class InventarioService {
       fichas.map((ficha) => [ficha.productoId, ficha]),
     );
 
+    // La calculadora de Inventario descuenta del costo lo ya reembolsado.
+    const reembolsos = await reembolsosParcialesPorProducto(this.productoRepo.manager, ids);
     const reglas = await this.reglasPorProducto(productos);
     return productos.map((producto) => {
       const ficha = fichaPorProducto.get(producto.id) || null;
-      return { producto, ficha, reglas: this.withCompleteness(reglas.get(producto.id), ficha) };
+      return { producto: { ...producto, reembolsoParcial: reembolsos.get(producto.id) ?? null }, ficha, reglas: this.withCompleteness(reglas.get(producto.id), ficha) };
     });
   }
 

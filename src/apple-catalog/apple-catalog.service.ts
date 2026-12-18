@@ -10,6 +10,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import { CatalogItem } from '../catalog/catalog-item.entity';
 import { accessoryCompatibleModels } from './accessory-compatible-models';
+import { claveAccesorioApple, modelosCompatiblesAccesorio } from './accessory-compatibility-rules';
 import {
   coverageReport,
   consolidateCatalog,
@@ -286,6 +287,11 @@ export class AppleCatalogService implements OnModuleInit, OnModuleDestroy {
   async accessoryCompatibility() {
     const catalog = await this.getCatalog();
     return accessoryCompatibleModels(catalog.models, new Date().toISOString().slice(0, 10));
+  }
+
+  /** Modelos compatibles según el nombre del accesorio Apple; vacío si no se reconoce con certeza. */
+  async accessorySuggestion(nombre?: string | null): Promise<string[]> {
+    return claveAccesorioApple(nombre) ? modelosCompatiblesAccesorio(nombre, await this.accessoryCompatibility()) : [];
   }
 
   async search(params: { q?: string; tipo?: string; page?: number; pageSize?: number }) {

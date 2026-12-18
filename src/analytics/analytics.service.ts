@@ -300,7 +300,13 @@ const splitTipoCambio = (venta: Venta, seller: string) => {
   return base || 0;
 };
 
-const sellerMetrics = (venta: Venta, seller: string, source: 'producto' | 'venta' = 'venta', historicalCost?: number | null) => {
+// Reparto editado de una venta de ambos: pasa ganancia de uno a otro sin tocar el costo ni el total.
+const ajusteReparto = (venta: Venta, target: string) => {
+  const ajuste = Number(venta.ajusteRepartoGonzalo || 0) || 0;
+  return target === 'gonzalo' ? ajuste : -ajuste;
+};
+
+export const sellerMetrics = (venta: Venta, seller: string, source: 'producto' | 'venta' = 'venta', historicalCost?: number | null) => {
   const vend = getVentaSellerBySource(venta, source) || (source === 'venta' ? getProductoSeller(venta.producto) : '');
   const target = normalizeSeller(seller);
   if (!vend || !target) return null;
@@ -322,7 +328,7 @@ const sellerMetrics = (venta: Venta, seller: string, source: 'producto' | 'venta
 
   if (vend === SPLIT_VENDOR && SELLERS.includes(target)) {
     if (String(venta.producto?.tipo || '').toLowerCase() === 'accesorios') {
-      const income = precioVentaTotal / 2;
+      const income = precioVentaTotal / 2 + ajusteReparto(venta, target);
       const cost = costoTotal / 2;
       const ganancia = income - cost;
       return { income, cost, ganancia, porcentaje: cost > 0 ? ganancia / cost * 100 : 0, share: 0.5 };
@@ -334,7 +340,7 @@ const sellerMetrics = (venta: Venta, seller: string, source: 'producto' | 'venta
         0,
     );
     const tc = splitTipoCambio(venta, target);
-    const income = precioVentaTotal / 2;
+    const income = precioVentaTotal / 2 + ajusteReparto(venta, target);
     const cambioBase = Number(venta.tipoCambio || tc);
     const diferenciaCambio = venta.producto?.valor?.monedaCompra === 'PEN' ? 0 : valorUsd * (tc - cambioBase);
     const incluyeAccesorios = venta.distribucionStock?.some((part) => part.nombre && part.productoId !== venta.productoId);

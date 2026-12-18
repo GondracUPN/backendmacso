@@ -30,7 +30,7 @@ import { isAccessoryStock } from '../producto/accessory-rules';
 import { Producto } from '../producto/producto.entity';
 import { ProductoValor } from '../producto/producto-valor.entity';
 import { calculateProfitPercentage } from './venta-profit.utils';
-import { aplicarReclamosParcialesPendientes } from '../finanzas/reclamo-ajuste-venta';
+import { aplicarReclamosParcialesPendientes, revalorizarReclamosParciales } from '../finanzas/reclamo-ajuste-venta';
 import { Gasto } from '../gastos/entities/gasto.entity';
 import { reservaActivaSql, reservaActivaWhere } from './estado-comercial';
 import { VentaDevolucion } from './venta-devolucion.entity';
@@ -2281,6 +2281,10 @@ export class VentaService {
     await lockAccessoryTopology(this.transactionManager);
     await this.transactionManager.query('SELECT id FROM venta WHERE id = $1 FOR UPDATE', [id]);
     const saved = await this.updateSale(id, dto);
+    const cambiaTc = [dto.tipoCambio, (dto as any).tipoCambioGonzalo, (dto as any).tipoCambioRenato].some((tc) => tc !== undefined);
+    if (cambiaTc && await revalorizarReclamosParciales(this.transactionManager, saved.productoId, { id: saved.id, tipoCambio: Number(saved.tipoCambio) || null })) {
+      saved.costoDevuelto = (await this.ventaRepo.findOneByOrFail({ id })).costoDevuelto;
+    }
     if (dto.precioLista != null || dto.descuento != null || dto.grupoOperacion != null) {
       this.validateFinancialFields(dto, Number(saved.precioVenta));
       return this.applyFinancialFields(saved, dto);
@@ -2288,8 +2292,27 @@ export class VentaService {
     return saved;
   }
 
+  private aplicarReparto(venta: Venta, vendedor: string | null | undefined, ajuste?: number): void {
+    if (!isSplitSeller(vendedor)) { venta.ajusteRepartoGonzalo = 0; return; }
+    if (ajuste === undefined) return;
+    if (Math.abs(toCents(ajuste)) * 2 > toCents(venta.precioVenta)) {
+      throw new BadRequestException('El reparto no puede mover más que la mitad del precio de venta.');
+    }
+    venta.ajusteRepartoGonzalo = ajuste;
+  }
+
   private async updateSale(id: number, dto: UpdateVentaDto): Promise<Venta> {
     const venta = await this.findOne(id);
+    // Cambiar solo el reparto no toca importes, costos ni cobros: se permite aunque haya devoluciones.
+    const soloReparto = dto.ajusteRepartoGonzalo !== undefined
+      && Object.entries(dto).every(([campo, valor]) => campo === 'ajusteRepartoGonzalo' || valor === undefined);
+    if (soloReparto && venta.estadoComercial !== 'cancelada') {
+      const vendedor = normalizeSellerLabel(venta.vendedor) ?? sellerFromProducto(
+        venta.producto ?? await this.productoRepo.findOne({ where: { id: venta.productoId }, loadEagerRelations: false }), null);
+      if (!isSplitSeller(vendedor)) throw new BadRequestException('Solo se puede repartir la ganancia de una venta de ambos.');
+      this.aplicarReparto(venta, vendedor, dto.ajusteRepartoGonzalo);
+      return this.ventaRepo.save(venta);
+    }
     if (venta.clienteId && this.transactionManager) {
       const [credito] = await this.transactionManager.query("SELECT id FROM venta_pagos WHERE venta_id=$1 AND (origen='saldo_cliente' OR saldo_convertido>0) LIMIT 1",[id]);
       if (credito) throw new BadRequestException('Esta venta tiene saldo a favor vinculado. Sus importes históricos no se pueden modificar.');
@@ -2371,6 +2394,7 @@ export class VentaService {
         sum + Number(row.costoUnitario ?? getAccessoryUnitCost(byId.get(Number(row.productoId)))) * Number(row.cantidad || 0), 0);
       venta.ganancia = +(Number(venta.precioVenta) - cost).toFixed(2);
       venta.porcentajeGanancia = calculateProfitPercentage(Number(venta.ganancia), cost);
+      this.aplicarReparto(venta, venta.vendedor, dto.ajusteRepartoGonzalo);
       const saved = await this.ventaRepo.save(venta);
       await this.syncSaleIncome(saved, dto.incomeBank, dto.incomePaymentType, dto.incomeSku, dto.incomeParts, { cuentaId: dto.incomeAccountId, metodo: dto.incomeMethod });
       await this.cache.del?.('productos:stats').catch?.(() => {});
@@ -2478,6 +2502,7 @@ export class VentaService {
     }
 
     if (dto.fechaVenta !== undefined) venta.fechaVenta = dto.fechaVenta;
+    this.aplicarReparto(venta, nextVendedor, dto.ajusteRepartoGonzalo);
 
     const saved = await this.ventaRepo.save(venta);
     await this.syncSaleIncome(saved, dto.incomeBank, dto.incomePaymentType, dto.incomeSku, dto.incomeParts, { cuentaId: dto.incomeAccountId, metodo: dto.incomeMethod });
