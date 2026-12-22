@@ -123,7 +123,7 @@ export class LoansService {
 
       const expense = await expenses.save(expenses.create({
         userId, scheduledChargeId: id, scheduledPeriod, concepto: LOAN_PAYMENT_CONCEPT,
-        metodoPago: 'debito', tarjeta: 'efectivo', moneda: loan.moneda,
+        metodoPago: 'debito', tarjeta: dto.banco ?? 'efectivo', moneda: loan.moneda,
         monto: loan.monto, montoPen: loan.moneda === 'PEN' ? loan.monto : null,
         fecha: dto.paidDate, notas: loan.loanTerms!.name,
       }));

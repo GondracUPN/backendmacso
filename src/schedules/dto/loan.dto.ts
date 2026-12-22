@@ -1,4 +1,5 @@
 import { IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { PRESTAMO_BANCOS } from '../../gastos/prestamo-cliente';
 
 export class LoanDto {
   @IsString() @Matches(/\S/) @MaxLength(100)
@@ -40,4 +41,8 @@ export class PayLoanDto {
 
   @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01)
   expectedAmount: number;
+
+  // Cuenta de donde sale el pago; sin indicarla se registra en efectivo.
+  @IsOptional() @IsIn(PRESTAMO_BANCOS as unknown as string[])
+  banco?: string;
 }

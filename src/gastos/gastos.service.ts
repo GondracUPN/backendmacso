@@ -118,7 +118,30 @@ export class GastosService {
     await repo.save(itf);
   }
 
+  private applyExchange(g: Gasto, rate: unknown) {
+    const tc = Number(rate);
+    if (g.metodoPago !== 'debito' || g.moneda !== 'PEN') {
+      throw new BadRequestException('El cambio de dólares se registra en débito con soles.');
+    }
+    if (!(tc > 0 && tc < 10000) || Number(tc.toFixed(4)) !== tc) {
+      throw new BadRequestException('Ingresa un tipo de cambio positivo de hasta cuatro decimales.');
+    }
+    // Centavos de PEN y tasa en diezmilésimas para redondear una sola vez.
+    const usdCents = Math.round(Math.round(Number(g.monto) * 100) * 10000 / Math.round(tc * 10000));
+    if (!(usdCents > 0 && usdCents < 1e12)) {
+      throw new BadRequestException('Monto en dólares fuera de rango.');
+    }
+    g.clasificacionFinanciera = null;
+    g.ventaVinculadaId = null;
+    g.productoVinculadoId = null;
+    g.tarjeta = 'efectivo';
+    g.tasaUsdPen = tc.toFixed(4);
+    g.pagoObjetivo = 'USD';
+    g.montoUsdAplicado = (usdCents / 100).toFixed(2);
+  }
+
   private async isConceptAllowed(concepto: string, metodoPago: 'debito' | 'credito', userId: number) {
+    if (concepto === 'tipocambio') return metodoPago === 'debito';
     const allowedDeb = new Set(['comida', 'gusto', 'ingreso', 'itf', 'pago_tarjeta', 'retiro_agente', 'gastos_recurrentes', 'transporte', 'pago_envios', 'cashback', 'bolsa']);
     const allowedCred = new Set(['comida', 'gusto', 'inversion', 'pago_envios', 'deuda_cuotas', 'gastos_recurrentes', 'desgravamen', 'intereses', 'transporte', 'reinicio', 'cashback']);
     if (metodoPago === 'debito' && allowedDeb.has(concepto)) return true;
@@ -158,7 +181,7 @@ export class GastosService {
         where: { userId, fecha: dto.fecha, concepto: isLoan ? In(PRESTAMO_CLIENTE_CONCEPTS) : concepto, metodoPago, moneda },
         order: { id: 'DESC' },
       });
-      const card = String(dto.tarjeta || '');
+      const card = concepto === 'tipocambio' ? 'efectivo' : String(dto.tarjeta || '');
       const paymentCard = metodoPago === 'debito' && concepto === 'pago_tarjeta'
         ? String(dto.tarjetaPago || '')
         : '';
@@ -232,6 +255,7 @@ export class GastosService {
           : null,
     });
 
+    if (concepto === 'tipocambio') this.applyExchange(gasto, dto.tipoCambioDia);
     const saved = concepto === 'ingreso'
       ? await this.repo.manager.transaction(async (manager) => {
           const repo = manager.getRepository(Gasto);
@@ -822,6 +846,14 @@ export class GastosService {
     if (dto.monto !== undefined || dto.moneda !== undefined || dto.tipoCambioDia !== undefined) {
       const rate = Number(g.tasaUsdPen || 3.7);
       g.montoPen = (g.moneda === 'USD' ? Number(g.monto) * rate : Number(g.monto)).toFixed(2) as any;
+    }
+
+    if (g.concepto === 'tipocambio') {
+      this.applyExchange(g, dto.tipoCambioDia === undefined && originalConcepto === 'tipocambio' ? g.tasaUsdPen : dto.tipoCambioDia);
+    } else if (originalConcepto === 'tipocambio' && g.concepto !== 'pago_tarjeta') {
+      g.pagoObjetivo = null;
+      g.montoUsdAplicado = null;
+      if (g.moneda === 'PEN') g.tasaUsdPen = null;
     }
 
     const nextCantidad500 = isLoan ? null : dto.cantidad500 !== undefined ? dto.cantidad500 : g.cantidad500;

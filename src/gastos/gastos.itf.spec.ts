@@ -15,6 +15,20 @@ describe('ITF en ingresos', () => {
     return { service, repo };
   };
 
+  it('convierte efectivo para un usuario sin ITF y recalcula al editar', async () => {
+    const { service, repo } = makeService();
+    const dto = { concepto: 'tipocambio', metodoPago: 'debito', moneda: 'PEN', monto: 3700,
+      tipoCambioDia: 3.7, montoUsdAplicado: 1, fecha: '2026-10-02', allowDuplicate: true } as const;
+    const saved = await service.create(42, dto);
+    expect(saved).toMatchObject({ userId: 42, tarjeta: 'efectivo', montoUsdAplicado: '1000.00' });
+    expect(repo.save).toHaveBeenCalledTimes(1);
+    repo.findOne.mockResolvedValue(saved);
+    await expect(service.update(42, 'user', 1, { tipoCambioDia: 4 })).resolves.toMatchObject({ montoUsdAplicado: '925.00' });
+    await expect(service.create(42, { ...dto, tipoCambioDia: undefined })).rejects.toThrow(/tipo de cambio/);
+    await expect(service.create(42, { ...dto, moneda: 'USD' })).rejects.toThrow(/soles/);
+    await expect(service.create(42, { ...dto, metodoPago: 'credito' })).rejects.toThrow(/no permitido/);
+  });
+
   it('aplica 0.005 % solo al ingreso único en soles mayor de 1000', () => {
     expect(calculateIncomeItf(1000)).toBe(0);
     expect(calculateIncomeItf(1000.01)).toBe(0.05);

@@ -741,7 +741,7 @@ export class FinanzasService {
       .getRepository(Gasto)
       .createQueryBuilder('g')
       .where('g.clasificacionFinanciera IS NULL')
-      .andWhere('g.concepto NOT IN (:...excludedConcepts)', { excludedConcepts: ['ingreso', DEVOLUCION_PRESTAMO_CONCEPT, DEUDA_MANUAL] })
+      .andWhere('g.concepto NOT IN (:...excludedConcepts)', { excludedConcepts: ['ingreso', 'tipocambio', DEVOLUCION_PRESTAMO_CONCEPT, DEUDA_MANUAL] })
       .andWhere("(g.metodoPago <> 'debito' OR LOWER(TRIM(g.concepto)) NOT IN (:...loanConcepts))", { loanConcepts: PRESTAMO_CLIENTE_CONCEPTS })
       .andWhere('g.saleId IS NULL')
       .orderBy('g.fecha', 'DESC')

@@ -370,7 +370,7 @@ export class FinanzasAnalisisService {
              g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.clasificacion_financiera AS clasificacion,
              g.notas, g.sale_id AS "saleId"
         FROM gastos g
-       WHERE g.deleted_at IS NULL AND g.fecha BETWEEN $1 AND $2 AND g.concepto <> $3`,
+       WHERE g.deleted_at IS NULL AND g.fecha BETWEEN $1 AND $2 AND g.concepto NOT IN ($3, 'tipocambio')`,
       [f.from, f.to, DEUDA_MANUAL],
     );
     const esCobroAutomatico = (g: any) =>
@@ -1073,7 +1073,7 @@ export class FinanzasAnalisisService {
              sum(COALESCE(g.monto_pen, CASE WHEN g.moneda = 'USD' THEN g.monto * COALESCE(g.tasa_usd_pen, 0) ELSE g.monto END)) AS total
         FROM gastos g
        WHERE g.deleted_at IS NULL AND g.sale_id IS NULL AND COALESCE(g.notas, '') NOT LIKE '\\_\\_SALE\\_%' AND COALESCE(g.notas, '') NOT LIKE '\\_\\_REFUND\\_\\_%'
-         AND g.metodo_pago = 'debito'
+         AND g.metodo_pago = 'debito' AND g.concepto <> 'tipocambio'
        GROUP BY 1, 2, 3`);
     for (const g of gastos) {
       const cents = toCents(g.total);
