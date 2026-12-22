@@ -47,6 +47,10 @@ describe('permisos HTTP comerciales (sin base de datos)', () => {
     await request(app.getHttpServer()).post('/ventas').auth(token('user'), { type: 'bearer' }).send({}).expect(403);
     expect(svc.create).not.toHaveBeenCalled();
   });
+  test('marcar la entrega de un pedido requiere admin', async () => {
+    await request(app.getHttpServer()).patch('/ventas/a-pedido/entrega').send({}).expect(401);
+    await request(app.getHttpServer()).patch('/ventas/a-pedido/entrega').auth(token('user'), { type: 'bearer' }).send({ ventaId: 1, entregado: true }).expect(403);
+  });
   test('admin puede escribir', async () => {
     await request(app.getHttpServer()).post('/ventas').auth(token('admin'), { type: 'bearer' }).send({}).expect(201);
   });

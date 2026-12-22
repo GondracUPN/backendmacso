@@ -1,4 +1,6 @@
 import { pedidoCliente } from './pedido-cliente';
+import { entregaPedido } from './pedido-entrega';
+import { EntregaPedidoDto } from './dto/entrega-pedido.dto';
 import { Reembolso } from '../finanzas/entities/reembolso.entity';
 import { SaldosClientesService } from '../finanzas/saldos-clientes.service';
 import { lockAccessoryTopology } from './accessory-locks';
@@ -1057,6 +1059,20 @@ export class VentaService {
     return qb.getMany();
   }
 
+  /** Solo cambia la entrega: no toca pagos, saldos ni el estado comercial. */
+  async marcarEntregaPedido({ ventaId, adelantoId, entregado, fecha }: EntregaPedidoDto) {
+    const marca = {
+      entregadoCliente: entregado,
+      fechaEntregaCliente: entregado
+        ? fecha?.slice(0, 10) || new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' }) : null,
+    };
+    const result = ventaId
+      ? await this.ventaRepo.update({ id: ventaId, anuladaAt: IsNull(), estadoComercial: Not('cancelada') }, marca)
+      : await this.adelantoRepo.update({ id: adelantoId, canceladoAt: IsNull() }, marca);
+    if (!result.affected) throw new NotFoundException('El pedido no existe o fue anulado.');
+    return { ventaId: ventaId ?? null, adelantoId: ventaId ? null : adelantoId, entregado, fechaEntrega: marca.fechaEntregaCliente };
+  }
+
   async pedidoSummary() {
     const ventas = await this.conDeudaCliente(await this.ventaRepo
       .createQueryBuilder('v')
@@ -1133,6 +1149,7 @@ export class VentaService {
         codigosAccesorios: [...new Set(incluidos.map((parte) => `ACC-${porId.get(parte.productoId)?.codigoInventario || parte.productoId}`))],
         cantidad: Math.max(0, Number(venta.cantidad || 1) - Number(venta.cantidadDevuelta || 0)) + unidadesIncluidas,
         estadoComercial: venta.estadoComercial,
+        ...entregaPedido(codigoPedido(venta.productoId, producto), venta.fechaVenta, venta, adelanto),
         cliente,
         vendedor: seller,
         estadoPago: status.estadoPago,
@@ -1171,6 +1188,7 @@ export class VentaService {
         adelantoId: adelanto.id,
         productoId: adelanto.productoId,
         codigoProducto: codigoPedido(adelanto.productoId, producto),
+        ...entregaPedido(codigoPedido(adelanto.productoId, producto), adelanto.fechaAdelanto, adelanto),
         cliente,
         vendedor: seller,
         estadoPago: status.estadoPago,
@@ -1213,6 +1231,7 @@ export class VentaService {
         adelantoId: null,
         productoId: producto.id,
         codigoProducto: codigoPedido(producto.id, producto),
+        ...entregaPedido(codigoPedido(producto.id, producto), fecha),
         cliente,
         vendedor: seller,
         estadoPago: status.estadoPago,

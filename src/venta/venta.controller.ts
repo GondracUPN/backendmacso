@@ -23,6 +23,7 @@ import { CreateVentaAdelantoDto } from './dto/create-venta-adelanto.dto';
 import { CompleteVentaAdelantoDto } from './dto/complete-venta-adelanto.dto';
 import { AddVentaAdelantoCuotaDto } from './dto/add-venta-adelanto-cuota.dto';
 import { CancelVentaAdelantoDto } from './dto/cancel-venta-adelanto.dto';
+import { EntregaPedidoDto } from './dto/entrega-pedido.dto';
 import { AnularVentaDto, DevolverVentaDto, EliminarVentaDto } from './dto/devolver-venta.dto';
 import { CurrentUser, JwtUserPayload } from '../auth/decorators/current-user.decorator';
 
@@ -207,6 +208,12 @@ export class VentaController {
   @Get('a-pedido')
   pedidoSummary() {
     return this.svc.pedidoSummary();
+  }
+
+  @Roles('admin')
+  @Patch('a-pedido/entrega')
+  marcarEntregaPedido(@Body() dto: EntregaPedidoDto) {
+    return this.svc.marcarEntregaPedido(dto);
   }
 
   @Get(':id')

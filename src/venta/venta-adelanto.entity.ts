@@ -60,6 +60,13 @@ export class VentaAdelanto {
   @Column({ type: 'text', nullable: true })
   motivoCancelacion?: string | null;
 
+  // Entrega al cliente en Ventas a pedido; nulo = sin marcar (ver pedido-entrega.ts).
+  @Column({ type: 'boolean', nullable: true })
+  entregadoCliente?: boolean | null;
+
+  @Column({ type: 'date', nullable: true })
+  fechaEntregaCliente?: string | null;
+
   @CreateDateColumn()
   createdAt: Date;
 }
