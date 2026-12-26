@@ -66,7 +66,9 @@ import { AppCacheInvalidator } from './common/app-cache';
           type: 'postgres',
           url: cfg.get<string>('DATABASE_URL'),
           ssl: isProd ? { rejectUnauthorized: false } : false,
-          extra: { max: 10 },
+          // Abrir una conexion a la base remota cuesta ~500 ms: se conservan 5 min sin uso
+          // (por defecto pg las cierra a los 10 s y la siguiente accion pagaba la reconexion).
+          extra: { max: 10, idleTimeoutMillis: 300_000, keepAlive: true },
           autoLoadEntities: true,
           // Ensure all entities are picked up in dev/prod
           entities: [join(__dirname, '/**/*.entity{.ts,.js}')],

@@ -7,6 +7,7 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, IsNull } from 'typeorm';
 import { Venta } from '../venta/venta.entity';
 import { VentaAdelanto } from '../venta/venta-adelanto.entity';
+import { pedidoCliente } from '../venta/pedido-cliente';
 import { Gasto } from '../gastos/entities/gasto.entity';
 import {
   CuentaFinanciera,
@@ -144,6 +145,7 @@ export class FinanzasLedgerService {
         let adelantoId: number | null = null;
         let esAdelanto = false;
         let verificado = true;
+        let deudaCliente = false;
 
         if (input.ventaId) {
           const venta = await manager
@@ -171,6 +173,7 @@ export class FinanzasLedgerService {
             );
           }
           ventaId = venta.id;
+          deudaCliente = Boolean(venta.clienteId || pedidoCliente(venta.vendedor));
           verificado = venta.conciliacionHistorica !== 'pendiente';
         } else {
           const adelanto = await manager
@@ -248,6 +251,7 @@ export class FinanzasLedgerService {
             montoPen,
             input.fechaPago,
             saved.id,
+            deudaCliente ? cuenta : null,
           );
         if (adelantoId)
           await this.aplicarACuotasDeAdelanto(
@@ -321,13 +325,18 @@ export class FinanzasLedgerService {
     return cuenta;
   }
 
-  /** Refleja el pago en las filas de ingreso por cobrar (Deuda / x500) que ya existen en Gastos. */
+  /**
+   * Refleja el pago en las filas de ingreso por cobrar (Deuda / x500) que ya existen en Gastos.
+   * Las filas 'cash' solo son deuda cuando la venta es de un cliente (cuentaCliente presente);
+   * en las demás ventas son efectivo ya cobrado por depositar y no se tocan.
+   */
   private async aplicarAIngresosDeVenta(
     manager: EntityManager,
     ventaId: number,
     cents: number,
     fecha: string,
     pagoId: number,
+    cuentaCliente: CuentaFinanciera | null,
   ) {
     const repo = manager.getRepository(Gasto);
     const rows = await repo.find({
@@ -336,7 +345,10 @@ export class FinanzasLedgerService {
     });
     let restante = cents;
     for (const row of rows.filter(
-      (r) => r.salePaymentType === 'card' || r.salePaymentType === 'debt',
+      (r) =>
+        r.salePaymentType === 'card' ||
+        r.salePaymentType === 'debt' ||
+        (r.salePaymentType === 'cash' && cuentaCliente),
     )) {
       if (restante <= 0) break;
       const total = toCents(row.monto);
@@ -348,7 +360,12 @@ export class FinanzasLedgerService {
         : [];
       if (!history.length && recibido > 0)
         history.push({ amount: recibido / 100, paidAt: row.salePaidAt || '' });
-      history.push({ amount: aplicar / 100, paidAt: fecha, pagoId });
+      // La fila 'cash' nace en 'efectivo': se guarda la cuenta que recibió este cobro.
+      const bank =
+        row.salePaymentType === 'cash'
+          ? cuentaCliente?.legacyCodigo || cuentaCliente?.codigo
+          : undefined;
+      history.push({ amount: aplicar / 100, paidAt: fecha, pagoId, ...(bank ? { bank } : {}) });
       row.salePaymentHistory = history;
       row.saleReceivedAmount = fromCents(recibido + aplicar).toFixed(2);
       row.salePaidAt = fecha;

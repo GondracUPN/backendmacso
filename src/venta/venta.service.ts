@@ -46,7 +46,7 @@ import { ajustarStockAccesoriosDeEquipo, unidadesPorReponer } from './stock-rest
 import { costoEnSoles } from './costo-en-soles';
 import { CuentaFinanciera } from '../finanzas/entities/cuenta-financiera.entity';
 import { User } from '../auth/entities/user.entity';
-import { formatAppleWatchName } from '../common/product-name.util';
+import { formatAppleWatchName, formatProductModel } from '../common/product-name.util';
 import { FinanzasLedgerService } from '../finanzas/finanzas-ledger.service';
 import { toCents } from '../finanzas/finanzas-calc';
 import { desgloseVentaConAccesorios, ventaConDesglose } from './reparto-venta-equipo';
@@ -134,24 +134,10 @@ const accessoryFamily = (detail: any): string => {
 const buildProductoNombre = (producto?: Producto | null) => {
   if (!producto) return '-';
   const detalle = (producto as any).detalle || {};
-  const tipo = String((producto as any).tipo || '').trim();
-  const tipoLower = tipo.toLowerCase();
-  if (tipoLower === 'otro') return detalle.descripcionOtro || 'Otros';
-  if (tipoLower === 'iphone') {
-    return ['iPhone', detalle.numero, detalle.modelo].filter(Boolean).join(' ');
-  }
-  if (tipoLower === 'watch') {
-    return formatAppleWatchName(detalle);
-  }
-  return [
-    tipo,
-    detalle.gama,
-    detalle.procesador,
-    detalle.tamano || detalle['tamaño'] || detalle.tamanio,
-    detalle.almacenamiento,
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const tipo = String((producto as any).tipo || '').trim().toLowerCase();
+  if (tipo === 'watch') return formatAppleWatchName(detalle);
+  const modelo = formatProductModel(tipo, detalle);
+  return ['iphone', 'otro', 'accesorios'].includes(tipo) ? modelo : [modelo, detalle.almacenamiento].filter(Boolean).join(' ');
 };
 const buildMoneyStats = (saleAmount: number, costAmount: number) => {
   const ganancia = +(saleAmount - costAmount).toFixed(2);
@@ -1074,7 +1060,9 @@ export class VentaService {
   }
 
   async pedidoSummary() {
-    const ventas = await this.conDeudaCliente(await this.ventaRepo
+    // Lecturas independientes a la vez: cada una es un viaje a la base remota.
+    const [ventas, adelantos, productosPedido, reclamos] = await Promise.all([
+      this.ventaRepo
       .createQueryBuilder('v')
       .leftJoinAndSelect('v.producto', 'p')
       .leftJoinAndSelect('p.valor', 'val')
@@ -1084,9 +1072,8 @@ export class VentaService {
       .andWhere('v."estadoComercial" <> :cancelada', { cancelada: 'cancelada' })
       .orderBy('v.fechaVenta', 'DESC')
       .addOrderBy('v.id', 'DESC')
-      .getMany());
-
-    const adelantos = await this.adelantoRepo
+      .getMany().then((filas) => this.conDeudaCliente(filas)),
+      this.adelantoRepo
       .createQueryBuilder('a')
       .leftJoinAndSelect('a.producto', 'p')
       .leftJoinAndSelect('p.valor', 'val')
@@ -1095,11 +1082,10 @@ export class VentaService {
       .where('a.canceladoAt IS NULL')
       .orderBy('a.createdAt', 'DESC')
       .addOrderBy('a.id', 'DESC')
-      .getMany();
-
-    const productosPedido = await this.productoRepo.find({
-      relations: ['valor', 'detalle', 'tracking'],
-    });
+      .getMany(),
+      this.productoRepo.find({ relations: ['valor', 'detalle', 'tracking'] }),
+      this.ventaRepo.manager.getRepository(Reembolso).find({ select: ['productoId', 'estado'] }),
+    ]);
     const porId = new Map(productosPedido.map((producto) => [producto.id, producto]));
     const codigoPedido = (id: number, producto?: Producto | null) => isAccessoryStock(producto?.tipo)
       ? `ACC-${producto?.codigoInventario || id}` : `MS-${id}`;
@@ -1111,7 +1097,6 @@ export class VentaService {
       }
     }
 
-    const reclamos = await this.ventaRepo.manager.getRepository(Reembolso).find({ select: ['productoId', 'estado'] });
     const conReembolso = new Set(reclamos.filter(r => r.estado !== 'anulado').map(r => r.productoId));
     const rows: any[] = [];
     const soldProductIds = new Set<number>();

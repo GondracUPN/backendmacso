@@ -1,4 +1,5 @@
 import { SaldosClientesService } from './saldos-clientes.service';
+import { formatProductDisplay } from '../common/product-name.util';
 import { repararSaldosReclamoSinCobro } from './reclamo-saldos-reparacion';
 import { reabrirProductoConReclamosAnulados } from './reclamo-producto-disponibilidad';
 import { aplicarReclamoParcialAVenta, revertirAjusteReclamoParcial, tcReclamoParcial, ventaVigenteProducto } from './reclamo-ajuste-venta';
@@ -676,7 +677,7 @@ export class FinanzasService {
     return this.dataSource
       .query(
         `SELECT v.id, v."fechaVenta" AS "fechaComercial", v."precioVenta"::float AS precio, v.vendedor, p.tipo,
-              COALESCE(d.modelo, d."descripcionOtro", d.gama) AS modelo, p."codigoInventario",
+              to_jsonb(d) AS detalle, p."codigoInventario",
               COALESCE((SELECT sum(vp.monto_pen) FROM venta_pagos vp WHERE vp.venta_id = v.id AND vp.anulado_at IS NULL), 0)::float AS registrado,
               (SELECT min(vp.fecha_pago) FROM venta_pagos vp WHERE vp.venta_id = v.id AND vp.anulado_at IS NULL)::text AS "primerCobro",
               (SELECT COALESCE(json_agg(s ORDER BY s.distancia), '[]'::json) FROM (
@@ -698,7 +699,7 @@ export class FinanzasService {
         [pageSize, offset],
       )
       .then((rows: any[]) => ({
-        items: rows.map(({ total, ...r }) => r),
+        items: rows.map(({ total, detalle, ...r }) => ({ ...r, modelo: formatProductDisplay(r.tipo, detalle) })),
         total: rows[0]?.total || 0,
         page: params.page || 1,
         pageSize,

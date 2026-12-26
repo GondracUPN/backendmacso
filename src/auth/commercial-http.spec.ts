@@ -28,7 +28,7 @@ describe('permisos HTTP comerciales (sin base de datos)', () => {
         { provide: AppleCatalogService, useValue: { accessoryCompatibility: async () => [
           { id: 'iphone-13-mini', family: 'iphone', range: 'Mini', label: 'iPhone 13 mini', screen: '5.4″', chip: 'A15', year: 2021 },
         ] } },
-        { provide: AccesoriosCatalogoService, useValue: { list: async () => [], select: async () => [], withdrawFromCatalog: async () => ({ok:true,seleccionado:false}) } },
+        { provide: AccesoriosCatalogoService, useValue: { list: async () => [], select: async () => [], resend: async () => [], withdrawFromCatalog: async () => ({ok:true,seleccionado:false}) } },
         { provide: CatalogSalesIntegrationService, useValue: { receive: async () => ({ ok: true }) } }],
     }).compile();
     app = module.createNestApplication(); await app.init();
@@ -59,6 +59,9 @@ describe('permisos HTTP comerciales (sin base de datos)', () => {
     await request(app.getHttpServer()).post('/accesorios/catalogo/seleccion').auth(token('user'), { type: 'bearer' }).send({}).expect(403);
     await request(app.getHttpServer()).get('/accesorios/catalogo').auth(token('user'), { type: 'bearer' }).expect(403);
     await request(app.getHttpServer()).post('/accesorios/catalogo/seleccion').auth(token('admin'), { type: 'bearer' }).send({ keys: ['lot-10'], seleccionado: true }).expect(201);
+    await request(app.getHttpServer()).post('/accesorios/catalogo/reenviar').send({}).expect(401);
+    await request(app.getHttpServer()).post('/accesorios/catalogo/reenviar').auth(token('user'), { type: 'bearer' }).send({}).expect(403);
+    await request(app.getHttpServer()).post('/accesorios/catalogo/reenviar').auth(token('admin'), { type: 'bearer' }).send({ keys: ['lot-10'] }).expect(201);
   });
   test('retiro de accesorios exige el secreto de integración, sin JWT de usuario', async () => {
     await request(app.getHttpServer()).post('/integrations/catalog-accessories/withdraw').send({sku:'acc-lot-509'}).expect(401);

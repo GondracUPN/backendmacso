@@ -79,16 +79,17 @@ export class InventarioService {
       .getMany();
 
     const ids = productos.map((producto) => producto.id);
-    const fichas = ids.length
-      ? await this.inventarioRepo.find({ where: { productoId: In(ids) } })
-      : [];
+    // Lecturas independientes a la vez: cada una es un viaje a la base remota.
+    // La calculadora de Inventario descuenta del costo lo ya reembolsado.
+    const [fichas, reembolsos, reglas] = await Promise.all([
+      ids.length ? this.inventarioRepo.find({ where: { productoId: In(ids) } }) : ([] as Inventario[]),
+      reembolsosParcialesPorProducto(this.productoRepo.manager, ids),
+      this.reglasPorProducto(productos),
+    ]);
     const fichaPorProducto = new Map(
       fichas.map((ficha) => [ficha.productoId, ficha]),
     );
 
-    // La calculadora de Inventario descuenta del costo lo ya reembolsado.
-    const reembolsos = await reembolsosParcialesPorProducto(this.productoRepo.manager, ids);
-    const reglas = await this.reglasPorProducto(productos);
     return productos.map((producto) => {
       const ficha = fichaPorProducto.get(producto.id) || null;
       return { producto: { ...producto, reembolsoParcial: reembolsos.get(producto.id) ?? null }, ficha, reglas: this.withCompleteness(reglas.get(producto.id), ficha) };
@@ -204,8 +205,11 @@ export class InventarioService {
   }
 
   async upsert(productoId: number, data: UpdateInventarioDto) {
-    const producto = await this.assertProducto(productoId);
-    let ficha = await this.inventarioRepo.findOne({ where: { productoId } });
+    const [producto, existente] = await Promise.all([
+      this.assertProducto(productoId),
+      this.inventarioRepo.findOne({ where: { productoId } }),
+    ]);
+    let ficha = existente;
     if (!ficha) {
       ficha = this.inventarioRepo.create({ productoId, accesorios: [] });
     }
@@ -308,7 +312,8 @@ export class InventarioService {
         }
       }
       return manager.getRepository(Inventario).save(ficha);
-    }) : await this.inventarioRepo.save(ficha);
+    // Una sola fila: no necesita BEGIN/COMMIT aparte.
+    }) : await this.inventarioRepo.save(ficha, { transaction: false });
     return Object.assign(saved, { avisos, ...(completitud ? { completitud } : {}) });
   }
 
@@ -434,12 +439,10 @@ export class InventarioService {
   }
 
   private async assertProducto(productoId: number): Promise<Producto> {
-    if (typeof (this.productoRepo as any).findOne !== 'function') {
-      const exists = await this.productoRepo.exist({ where: { id: productoId } });
-      if (!exists) throw new NotFoundException(`Producto ${productoId} no encontrado.`);
-      return { id: productoId } as Producto;
-    }
-    const producto = await this.productoRepo.findOne({ where: { id: productoId }, relations: ['detalle'] });
+    // `find` por id hace una consulta; `findOne` con relaciones hace dos.
+    const [producto] = await this.productoRepo.find({
+      where: { id: productoId }, relations: ['detalle', 'tracking'], loadEagerRelations: false,
+    });
     if (!producto) throw new NotFoundException(`Producto ${productoId} no encontrado.`);
     return producto;
   }

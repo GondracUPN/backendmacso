@@ -1,4 +1,6 @@
 import { lockAccessoryTopology } from '../venta/accessory-locks';
+import { fotoColumnas, guardarCambios } from '../common/guardar-cambios';
+import { enGrupos } from '../common/en-grupos';
 import { eliminarProductoDefinitivo, EliminacionProducto } from './producto-eliminacion';
 import { AccesorioReferencia } from '../accesorios/accesorio-referencia.entity';
 import { EntityManager } from 'typeorm';
@@ -166,8 +168,11 @@ export class ProductoService {
     if (data.soloInventario && !isAccessoryStock(data.tipo)) {
       throw new BadRequestException('Solo los accesorios pueden quedar exclusivamente en Inventario.');
     }
-    if ((compraLima || isAccessoryStock(data.tipo)) && !this.referenceTransaction && !this.loteTransaction && this.productoRepo.manager) {
-      return this.productoRepo.manager.transaction((em) => this.conManager(em).create(data));
+    // Una sola transacción: el alta queda completa o no queda, y evita un BEGIN/COMMIT por tabla.
+    if (!this.referenceTransaction && !this.loteTransaction && this.productoRepo.manager) {
+      const creado = await this.productoRepo.manager.transaction((em) => this.conManager(em).create(data));
+      await this.invalidateListCache(); // tras el COMMIT
+      return creado;
     }
     if (isAccessoryStock(data.tipo) && this.productoRepo.manager) {
       await lockAccessoryTopology(this.productoRepo.manager);
@@ -304,10 +309,8 @@ export class ProductoService {
     }
 
     // 5) Retornar producto con todas las relaciones (incluye tracking)
-    const finalProd = await this.productoRepo.findOneOrFail({
-      where: { id: savedProducto.id },
-      relations: ['detalle', 'valor', 'tracking'],
-    });
+    const finalProd = await this.cargarCompleto(savedProducto.id);
+    if (!finalProd) throw new NotFoundException(`Producto con id ${savedProducto.id} no encontrado`);
     await this.invalidateListCache();
     return this.applyProrrateadoView(finalProd);
   }
@@ -644,16 +647,24 @@ export class ProductoService {
     });
   }
 
+  /** Una sola consulta: `findOne` con relaciones hace dos (primero el id y luego las filas). */
+  private async cargarCompleto(id: number): Promise<Producto | null> {
+    const [producto] = await this.productoRepo.find({ where: { id }, relations: ['detalle', 'valor', 'tracking'] });
+    return producto ?? null;
+  }
+
   /** Actualiza tipo, estado, accesorios, detalle y/o valor */
   async update(id: number, dto: UpdateProductoDto): Promise<Producto> {
     // 1) Cargar producto con relaciones
-    const producto = await this.productoRepo.findOne({
-      where: { id },
-      relations: ['detalle', 'valor', 'tracking'],
-    });
+    const producto = await this.cargarCompleto(id);
     if (!producto) {
       throw new NotFoundException(`Producto con id ${id} no encontrado`);
     }
+    // Se acumulan los cambios y se escribe una vez por tabla: cada consulta es un viaje a la base remota.
+    const fotoProducto = fotoColumnas(this.productoRepo, producto);
+    const fotoDetalle = fotoColumnas(this.detalleRepo, producto.detalle);
+    const fotoValor = fotoColumnas(this.valorRepo, producto.valor);
+    const guardarValor = () => guardarCambios(this.valorRepo, producto.valor, fotoValor);
     const compraLima = producto.origen === 'compra_lima';
     if (compraLima) {
       const valor = dto.valor;
@@ -675,7 +686,7 @@ export class ProductoService {
         await manager.query('SELECT id FROM producto WHERE id = $1 FOR UPDATE', [id]);
         return this.conManager(manager).update(id, dto);
       });
-      if (grupoParaActualizar) await this.invalidateListCache();
+      await this.invalidateListCache(); // tras el COMMIT: antes otra lectura podía guardar datos viejos
       return updated;
     }
     if (cambiaTipoStock) await liberarAccesoriosAlRetirarProducto(this.productoRepo.manager, producto);
@@ -741,8 +752,6 @@ export class ProductoService {
     if (dto.facturaDecSubida !== undefined) {
       producto.facturaDecSubida = !!dto.facturaDecSubida;
     }
-    
-    await this.productoRepo.save(producto);
 
     if (
       vendedorActualizado &&
@@ -772,12 +781,10 @@ export class ProductoService {
         (dto.detalle as any)?.modelo ?? (producto.detalle as any)?.modelo,
         producto.estado,
       );
-      await this.productoRepo.save(producto);
     } else if (!isAccessoryStock(producto.tipo) && isNewEquipment(producto.estado)) {
       const conCaja = ensureNewEquipmentBox(producto.tipo, producto.estado, producto.accesorios || []);
       if (conCaja.join('|') !== (producto.accesorios || []).join('|')) {
         producto.accesorios = conCaja;
-        await this.productoRepo.save(producto);
       }
     }
 
@@ -787,7 +794,6 @@ export class ProductoService {
       if (nextInitial < sold) throw new BadRequestException(`La cantidad no puede ser menor que las ${sold} unidades vendidas o reservadas.`);
       producto.stockInicial = nextInitial;
       producto.stockActual = nextInitial - sold;
-      await this.productoRepo.save(producto);
     }
 
     // 3) Actualizar detalle
@@ -802,7 +808,7 @@ export class ProductoService {
       }
       if (isAccessoryStock(producto.tipo)) await this.completarCompatibilidad(d, producto.detalle);
       Object.assign(producto.detalle, d);
-      await this.detalleRepo.save(producto.detalle);
+      await guardarCambios(this.detalleRepo, producto.detalle, fotoDetalle);
     }
 
     // Accesorio nuevo (no mica) siempre con caja; los lotes fusionados conservan su identidad.
@@ -812,9 +818,10 @@ export class ProductoService {
       const empaque = accessoryPackagingFor(producto.estado, producto.detalle, producto.empaqueAccesorio);
       if (empaque !== producto.empaqueAccesorio && isNewEquipment(producto.estado)) {
         producto.empaqueAccesorio = empaque;
-        await this.productoRepo.save(producto);
       }
     }
+    // Antes de los recálculos de grupo, que releen productos y valores de la base.
+    await guardarCambios(this.productoRepo, producto, fotoProducto);
 
     // 4) Actualizar valor + recÃ¡lculos
     if (dto.valor && producto.valor) {
@@ -834,7 +841,8 @@ export class ProductoService {
         : Number(v.costoEnvio));
       v.costoTotal = Number((v.valorSoles + v.costoEnvio).toFixed(2));
 
-      await this.valorRepo.save(v);
+      // Sin grupo de envío se guarda una sola vez, abajo, junto con el costo prorrateado.
+      if (envioGrupoId || oldEnvioGrupo) await guardarValor();
     }
 
     // Si está en grupo y se modificó peso o valorDec, sincroniza a todos
@@ -868,7 +876,11 @@ export class ProductoService {
         producto.valor.costoTotalProrrateado = Number(
           (Number(producto.valor.valorSoles || 0) + manualCostoEnvioProrrateado).toFixed(2),
         );
-        await this.valorRepo.save(producto.valor);
+        // El recálculo de grupo pudo escribir otro reparto en la base: se fija siempre el manual.
+        await this.valorRepo.update(producto.valor.id, {
+          costoEnvioProrrateado: producto.valor.costoEnvioProrrateado,
+          costoTotalProrrateado: producto.valor.costoTotalProrrateado,
+        });
       } else if (producto.envioGrupoId && manualCostoEnvio === undefined && !recalcularDesdeTarifa && (precioCambia || justLinkedToGroup)) {
         await this.recalcEnvioGrupo(producto.envioGrupoId);
       } else if (producto.envioGrupoId) {
@@ -878,14 +890,14 @@ export class ProductoService {
         if (producto.valor) {
           producto.valor.costoEnvioProrrateado = producto.valor.costoEnvio;
           producto.valor.costoTotalProrrateado = producto.valor.costoTotal;
-          await this.valorRepo.save(producto.valor);
+          await guardarValor();
         }
       } else if (producto.valor) {
         producto.valor.costoEnvioProrrateado = manualCostoEnvioProrrateado ?? producto.valor.costoEnvio;
         producto.valor.costoTotalProrrateado = Number(
           (Number(producto.valor.valorSoles || 0) + Number(producto.valor.costoEnvioProrrateado || 0)).toFixed(2),
         );
-        await this.valorRepo.save(producto.valor);
+        await guardarValor();
       }
     }
     if (justLinkedToGroup && producto.envioGrupoId) {
@@ -893,11 +905,14 @@ export class ProductoService {
     }
 
     // 5) Retornar entidad completa actualizada (incluye tracking)
-    const updated = await this.productoRepo.findOneOrFail({
-      where: { id },
-      relations: ['detalle', 'valor', 'tracking'],
-    });
-    (updated as any).reembolsoParcial = (await reembolsosParcialesPorProducto(this.productoRepo.manager, [id])).get(id) ?? null;
+    const leer = [
+      () => this.cargarCompleto(id),
+      () => reembolsosParcialesPorProducto(this.productoRepo.manager, [id]),
+    ] as const;
+    // Dentro de una transacción hay una sola conexión: en serie.
+    const [updated, reembolsos] = await enGrupos(leer, this.referenceTransaction ? 1 : 2);
+    if (!updated) throw new NotFoundException(`Producto con id ${id} no encontrado`);
+    (updated as any).reembolsoParcial = reembolsos.get(id) ?? null;
     await this.invalidateListCache();
     return this.applyProrrateadoView(updated);
   }

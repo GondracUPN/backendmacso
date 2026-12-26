@@ -15,7 +15,7 @@ import { In } from 'typeorm';
 import { compararRegimenes } from './tax-regimes';
 import { aggregateProfitByPeriod, visiblePeriods, type GroupBy, type ProfitInput } from './profit.utils';
 import { financialTotals, netSaleAmounts, productCost, roundMoney, saleAmounts, saleCost } from './financial-core';
-import { formatAppleWatchModel, formatAppleWatchName } from '../common/product-name.util';
+import { formatAppleWatchModel, formatProductDisplay, formatProductModel, ipadScreen, ramLabel, storageLabel } from '../common/product-name.util';
 import {
   buildInsights,
   computeDeltas,
@@ -68,6 +68,7 @@ type ProductAttrs = {
   pantalla: string;
   ram: string;
   ssd: string;
+  generacion: string;
 };
 
 type AnalyticsUniverse = {
@@ -175,11 +176,14 @@ function extractProductAttrs(p: Producto): ProductAttrs {
       break;
     }
   }
-  if (!pantalla) {
-    const candidates = Object.values(d || {}).filter((v) => typeof v === 'string') as string[];
-    const hit = candidates.map(String).find((vs) => known.find((x) => vs.includes(x)));
-    if (hit) pantalla = known.find((x) => String(hit).includes(x)) || '';
+  // Solo se deduce del texto libre: el número del iPhone (14) o la generación del iPad (11) no son pulgadas.
+  if (!pantalla && ['ipad', 'macbook', 'imac', 'otro'].includes(tipoP)) {
+    const texto = [d?.modelo, d?.descripcionOtro].filter(Boolean).join(' ');
+    pantalla = known.find((x) => new RegExp(`(^|[^\\d.])${x.replace('.', '\\.')}(?![\\d.])`).test(texto)) || '';
   }
+  // Un mismo modelo no se separa en dos grupos porque a un equipo le falte la pantalla.
+  if (!pantalla && tipoP === 'ipad') pantalla = ipadScreen(d);
+  if (!pantalla && tipoP === 'watch' && /^Ultra/i.test(formatAppleWatchModel(d))) pantalla = '49';
   const screenMatch = String(pantalla).match(/\d+(?:\.\d+)?/);
   pantalla = screenMatch ? screenMatch[0] : pantalla || '';
 
@@ -204,7 +208,10 @@ function extractProductAttrs(p: Producto): ProductAttrs {
       ? String((d as any)?.almacenamiento || (d as any)?.ssd).trim()
       : '';
 
-  return { tipo: tipoP, gama, proc, pantalla, ram, ssd };
+  // Solo identifica al modelo cuando no hay chip (iPad normal y mini).
+  const generacion = tipoP === 'ipad' && !proc ? String(d?.generacion ?? '').trim() : '';
+
+  return { tipo: tipoP, gama, proc, pantalla, ram, ssd, generacion };
 }
 
 function createAttrsMatcher(filters: {
@@ -377,90 +384,7 @@ const mapVentaForSeller = (venta: Venta, seller: string, source: 'producto' | 'v
 
 // Versión limpia para armar un display legible del producto sin caracteres extraños
 function productDisplayClean(p: Producto): string {
-  const tipo = (p.tipo || '').toLowerCase();
-  const d: any = p.detalle || {};
-  if (tipo === 'watch') return formatAppleWatchName(d);
-
-  const sanitize = (s: string) =>
-    s
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '') // quita acentos
-      .replace(/[^a-z0-9_]/g, ''); // quita rarezas/espacios
-
-  // Tamaño de pantalla por claves probables
-  let tam: any = null;
-  if (d && typeof d === 'object') {
-    for (const key of Object.keys(d)) {
-      const k = sanitize(key);
-      if (
-        k.includes('tamano') ||
-        k.includes('tamanio') ||
-        k.includes('tamanopantalla') ||
-        k.includes('pantalla') ||
-        k.includes('screen') ||
-        k.includes('size') ||
-        k === 'tam'
-      ) {
-        tam = d[key];
-        break;
-      }
-    }
-  }
-  if (!tam) {
-    const candidates = Object.values(d || {}).filter((v) => typeof v === 'string') as string[];
-    const known = ['10.2', '10.9', '11', '12.9', '13', '14', '15', '16'];
-    for (const val of candidates) {
-      const vs = String(val);
-      const hit = known.find((x) => vs.includes(x));
-      if (hit) { tam = hit; break; }
-    }
-  }
-
-  // Procesador por alias
-  let proc: any = null;
-  if (d && typeof d === 'object') {
-    for (const key of Object.keys(d)) {
-      const k = sanitize(key);
-      if (k.includes('procesador') || k === 'cpu' || k.includes('chip') || k.startsWith('proc')) {
-        proc = d[key];
-        break;
-      }
-    }
-  }
-
-  const ram = (d as any)?.ram || null;
-  const alm = (d as any)?.almacenamiento || (d as any)?.ssd || null;
-  const con = (d as any)?.conexion || (d as any)?.conectividad || null;
-  const modelo = (d as any)?.modelo || null;
-  const gama = (d as any)?.gama || null;          // Air/Pro/Normal/etc
-  const generacion = (d as any)?.generacion || null; // para Watch u otros
-
-  if (tipo === 'otro') {
-    return (d as any).descripcionOtro || 'Otro';
-  }
-
-  const fmtTam = (x: any) => {
-    if (!x) return null;
-    const s = String(x).trim();
-    // agrega ": pulgadas" si parece número/decimal
-    return /^\d+(?:\.\d+)?$/.test(s) ? `${s}"` : s;
-  };
-
-  const parts: string[] = [];
-  if (p.tipo) parts.push(String(p.tipo).charAt(0).toUpperCase() + String(p.tipo).slice(1));
-  // Gama junto al tipo para MacBook/iPad
-  if ((tipo === 'macbook' || tipo === 'ipad') && gama) parts.push(String(gama));
-  // Generación junto al tipo para Apple Watch
-  if (tipo === 'watch' && generacion) parts.push(String(generacion));
-
-  if (fmtTam(tam)) parts.push(fmtTam(tam)!);
-  if (proc) parts.push(String(proc));
-  if (ram) parts.push(String(ram));
-  if (alm) parts.push(String(alm));
-  if (con) parts.push(String(con));
-  if (modelo) parts.push(String(modelo));
-  return parts.join(' - ');
+  return formatProductDisplay(p.tipo, p.detalle as any);
 }
 
 @Injectable()
@@ -551,7 +475,7 @@ export class AnalyticsService {
 
   // Stale‑while‑revalidate wrapper for the heavy summary aggregation
   async summaryCached(params: Params) {
-    const key = appCacheKey(this.cache, this.buildKey('analytics:summary:v7', params));
+    const key = appCacheKey(this.cache, this.buildKey('analytics:summary:v8', params));
     const cached: any = await this.cache.get(key);
     const now = Date.now();
     const revalidateMs = 120_000; // recompute in background every 2 min if accessed
@@ -727,104 +651,6 @@ export class AnalyticsService {
     const inventoryHistoricalPurchasedUnits = +productosHistoricosComprados
       .reduce((s, p) => s + purchasedUnits(p) * productoShareForSeller(p, sellerTarget), 0)
       .toFixed(2);
-
-    // Helper to build a user-friendly display for each product
-    const productDisplay = (p: Producto): string => {
-      const tipo = (p.tipo || '').toLowerCase();
-      const d: any = p.detalle || {};
-      if (tipo === 'watch') return formatAppleWatchName(d);
-
-      const sanitize = (s: string) =>
-        s
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '') // quita acentos
-          .replace(/[^a-z0-9_]/g, ''); // quita rarezas/�/espacios
-
-      // Busca por clave probable (soporta 'tama��o', 'tamaño', etc.)
-      let tam: any = null;
-      if (d && typeof d === 'object') {
-        for (const key of Object.keys(d)) {
-          const k = sanitize(key);
-          if (
-            k.includes('tamano') ||
-            k.includes('tamanio') ||
-            k.includes('tamanopantalla') ||
-            k.includes('pantalla') ||
-            k.includes('screen') ||
-            k.includes('size') ||
-            k === 'tam'
-          ) {
-            tam = d[key];
-            break;
-          }
-        }
-      }
-      // Si no se encontró por clave, intenta detectar tamaño buscando valores típicos en los valores del detalle
-      if (!tam) {
-        const candidates = Object.values(d || {}).filter((v) => typeof v === 'string') as string[];
-        const known = ['10.2', '10.9', '11', '12.9', '13', '14', '15', '16'];
-        for (const val of candidates) {
-          const vs = String(val);
-          const hit = known.find((x) => vs.includes(x));
-          if (hit) {
-            tam = hit;
-            break;
-          }
-        }
-      }
-
-      // Procesador con alias
-      let proc: any = null;
-      if (d && typeof d === 'object') {
-        for (const key of Object.keys(d)) {
-          const k = sanitize(key);
-          if (k.includes('procesador') || k === 'cpu' || k.includes('chip') || k.startsWith('proc')) {
-            proc = d[key];
-            break;
-          }
-        }
-      }
-
-      const ram = d?.ram || null;
-      const alm = d?.almacenamiento || (d as any)?.ssd || null;
-      const con = d?.conexion || (d as any)?.conectividad || null;
-      const modelo = d?.modelo || null;
-      const gama = d?.gama || null;          // Air/Pro/Normal/etc
-      const generacion = d?.generacion || null; // para Watch u otros
-
-      if (tipo === 'otro') {
-        return d.descripcionOtro || 'Otro';
-      }
-
-      const fmtTam = (x: any) => {
-        if (!x) return null;
-        const s = String(x).trim();
-        // agrega ": pulgadas" si parece puro número/decimal
-        return /^\d+(?:\.\d+)?$/.test(s) ? `${s}"` : s;
-      };
-
-      const parts: string[] = [];
-      if (p.tipo) parts.push(String(p.tipo).charAt(0).toUpperCase() + String(p.tipo).slice(1));
-      // Gama junto al tipo para MacBook/iPad
-      if ((tipo === 'macbook' || tipo === 'ipad') && gama) parts.push(String(gama));
-      // Generación junto al tipo para Apple Watch
-      if (tipo === 'watch' && generacion) parts.push(String(generacion));
-
-      if (tipo === 'macbook' || tipo === 'ipad') {
-        if (fmtTam(tam)) parts.push(fmtTam(tam)!);
-        if (proc) parts.push(String(proc));
-      } else {
-        if (fmtTam(tam)) parts.push(fmtTam(tam)!);
-        if (proc) parts.push(String(proc));
-      }
-
-      if (ram) parts.push(String(ram));
-      if (alm) parts.push(String(alm));
-      if (con) parts.push(String(con));
-      if (modelo) parts.push(String(modelo));
-      return parts.join(' • ');
-    };
 
     // Active inventory = productos sin venta histórica, pero dentro del filtro de compra (si aplica)
     const latestTrackingEstadoCache = new Map<number, string>();
@@ -1384,6 +1210,7 @@ export class AnalyticsService {
       gama: string;
       proc: string;
       pantalla: string;
+      generacion: string;
       estado: string;
       ram: string;
       ssd: string;
@@ -1415,8 +1242,8 @@ export class AnalyticsService {
       const estado = normalizeProductState(p.estado) || 'sin estado';
       const ram = a.ram || '';
       const ssd = a.ssd || '';
-      const k: GroupKey = [a.tipo || 'otro', a.gama || '-', a.proc || '-', a.pantalla || '-', estado, ram || '-', ssd || '-'].join('|');
-      const g: Group = groups.get(k) || { tipo: a.tipo || 'otro', gama: a.gama || '', proc: a.proc || '', pantalla: a.pantalla || '', estado, ram, ssd, compras: [], ventas: [], margenes: [], comprasDet: [], ventasDet: [], ramSet: new Set(), ssdSet: new Set() };
+      const k: GroupKey = [a.tipo || 'otro', a.gama || '-', a.proc || '-', a.pantalla || '-', estado, ram || '-', ssd || '-', a.generacion || '-'].join('|');
+      const g: Group = groups.get(k) || { tipo: a.tipo || 'otro', gama: a.gama || '', proc: a.proc || '', pantalla: a.pantalla || '', generacion: a.generacion, estado, ram, ssd, compras: [], ventas: [], margenes: [], comprasDet: [], ventasDet: [], ramSet: new Set(), ssdSet: new Set() };
       const compraUnits = Math.max(1, purchasedUnits(p));
       const compraUnitCost = (Number(p.valor?.costoTotal ?? 0) || 0) / compraUnits;
       const compraUnitUsd = (Number(p.valor?.valorProducto ?? 0) || 0) / compraUnits;
@@ -1444,8 +1271,8 @@ export class AnalyticsService {
       const estado = normalizeProductState(p.estado) || 'sin estado';
       const ram = a.ram || '';
       const ssd = a.ssd || '';
-      const k: GroupKey = [a.tipo || 'otro', a.gama || '-', a.proc || '-', a.pantalla || '-', estado, ram || '-', ssd || '-'].join('|');
-      const g: Group = groups.get(k) || { tipo: a.tipo || 'otro', gama: a.gama || '', proc: a.proc || '', pantalla: a.pantalla || '', estado, ram, ssd, compras: [], ventas: [], margenes: [], comprasDet: [], ventasDet: [], ramSet: new Set(), ssdSet: new Set() };
+      const k: GroupKey = [a.tipo || 'otro', a.gama || '-', a.proc || '-', a.pantalla || '-', estado, ram || '-', ssd || '-', a.generacion || '-'].join('|');
+      const g: Group = groups.get(k) || { tipo: a.tipo || 'otro', gama: a.gama || '', proc: a.proc || '', pantalla: a.pantalla || '', generacion: a.generacion, estado, ram, ssd, compras: [], ventas: [], margenes: [], comprasDet: [], ventasDet: [], ramSet: new Set(), ssdSet: new Set() };
       const ventaUnits = soldUnits(v);
       if (ventaUnits <= 0) continue;
       const ventaUnitPrice = (Number(v.precioVenta) || 0) / ventaUnits;
@@ -1499,13 +1326,11 @@ export class AnalyticsService {
         labelParts.push('iPhone');
         if (g.gama) labelParts.push(g.gama);
       } else if (tipoKey === 'ipad') {
-        labelParts.push('iPad');
-        if (g.gama) labelParts.push(g.gama);
-        if (g.pantalla) labelParts.push(`${g.pantalla}\"`);
-        if (g.proc) labelParts.push(g.proc);
+        labelParts.push(formatProductModel('ipad', { gama: g.gama, procesador: g.proc, generacion: g.generacion, tamano: g.pantalla }));
       } else if (tipoKey === 'watch') {
         labelParts.push('Apple Watch');
         if (g.gama) labelParts.push(g.gama);
+        if (g.pantalla) labelParts.push(`${g.pantalla} mm`);
       } else if (tipoKey === 'macmini') {
         labelParts.push('Mac mini');
         if (g.proc) labelParts.push(g.proc);
@@ -1529,6 +1354,7 @@ export class AnalyticsService {
         gama: g.gama,
         proc: g.proc,
         pantalla: g.pantalla,
+        generacion: g.generacion,
         estado: g.estado,
         ram: g.ram,
         ssd: g.ssd,
@@ -1693,7 +1519,7 @@ export class AnalyticsService {
         productoId: product.id,
         category: String(product.tipo || 'otro').toLowerCase(),
         name: productDisplayClean(product),
-        model: [getAttrs(product).tipo, getAttrs(product).gama, getAttrs(product).proc, getAttrs(product).pantalla, getAttrs(product).ram, getAttrs(product).ssd, product.estado].filter(Boolean).join(' · '),
+        model: [formatProductModel(product.tipo, product.detalle as any), ramLabel(getAttrs(product).ram), storageLabel(getAttrs(product).ssd), product.estado].filter(Boolean).join(' · '),
         state: product.estado || 'Sin estado',
         date: String(sale.fechaVenta).slice(0, 10),
         purchaseDate: dateKey(product.valor?.fechaCompra),

@@ -10,7 +10,7 @@ test('recibir un lote importado con referencia lo saca de tránsito sin cambiar 
   inventory.manager = { transaction: (run) => run(manager) };
   const producto = { id: 1, tipo: 'accesorios', referenciaId: 5, origen: 'accesorio_importado', valor: { costoTotal: 80 },
     tracking: [{ id: 1, estado: 'comprado_sin_tracking' }, { id: 2, estado: 'recogido', fechaRecogido: '2026-10-20' }] };
-  const service = new InventarioService(inventory, { findOne: async () => producto } as any, { get: () => '' } as any);
+  const service = new InventarioService(inventory, { find: async () => [producto] } as any, { get: () => '' } as any);
   await service.upsert(1, { enAlmacen: true });
   expect(trackingUpdate).toHaveBeenCalledTimes(1);
   expect(trackingUpdate).toHaveBeenCalledWith(1, expect.objectContaining({ estado: 'recogido' }));
@@ -26,7 +26,7 @@ describe('InventarioService photos', () => {
     save: jest.fn(),
   };
   const productoRepo = {
-    exist: jest.fn(),
+    find: jest.fn(),
     createQueryBuilder: jest.fn(),
   };
   const configService = {
@@ -38,7 +38,7 @@ describe('InventarioService photos', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     configService.get.mockReturnValue('cloudinary://key:secret@demo');
-    productoRepo.exist.mockResolvedValue(true);
+    productoRepo.find.mockResolvedValue([{ id: 42 }]);
     inventarioRepo.save.mockImplementation(async (ficha) => ficha);
     service = new InventarioService(
       inventarioRepo as any,
@@ -159,7 +159,7 @@ describe('InventarioService validación por modelo del catálogo Apple', () => {
       save: jest.fn(async (row) => row),
       query: jest.fn().mockResolvedValue(duplicates),
     };
-    const productoRepo = { findOne: jest.fn().mockResolvedValue(producto), save: jest.fn() };
+    const productoRepo = { find: jest.fn().mockResolvedValue([producto]), save: jest.fn() };
     const config = { get: jest.fn().mockReturnValue('') };
     return { inventarioRepo, service: new InventarioService(inventarioRepo as any, productoRepo as any, config as any, appleCatalog) };
   };

@@ -16,7 +16,7 @@ import { Inventario } from '../inventario/inventario.entity';
 const repositoryMock = () => ({
   create: jest.fn((value) => value),
   save: jest.fn(),
-  find: jest.fn().mockResolvedValue([]),
+  find: jest.fn(),
   findOne: jest.fn(),
   findOneOrFail: jest.fn(),
   delete: jest.fn(),
@@ -68,7 +68,13 @@ describe('ProductoService', () => {
     detalleRepo = module.get(getRepositoryToken(ProductoDetalle));
     valorRepo = module.get(getRepositoryToken(ProductoValor));
     trackingRepo = module.get(getRepositoryToken(Tracking));
+    listar([]);
   });
+
+  // La carga de un producto usa find por id: responde lo configurado en findOne / findOneOrFail.
+  const listar = (lista: any[]) => productoRepo.find.mockImplementation(async ({ where }: any = {}) => (
+    where?.id ? [(await productoRepo.findOneOrFail({ where })) ?? (await productoRepo.findOne({ where }))] : lista
+  ));
 
   it('should be defined', () => {
     expect(service).toBeDefined();
@@ -372,7 +378,7 @@ describe('ProductoService', () => {
       },
       tracking: [{ id: 1, estado: 'recogido' }],
     } as any;
-    productoRepo.find.mockResolvedValue([existing]);
+    listar([existing]);
     const matching: any = {};
     for (const method of ['leftJoin', 'select', 'where', 'andWhere', 'orderBy']) matching[method] = () => matching;
     matching.getOne = jest.fn().mockResolvedValue({ id: 12, codigoInventario: 12 });
@@ -428,7 +434,7 @@ describe('ProductoService', () => {
   });
 
   it('conserva un único stock para unidades creadas explícitamente en el mismo lote', async () => {
-    productoRepo.find.mockResolvedValue([{ id: 50, codigoInventario: 1 }]);
+    listar([{ id: 50, codigoInventario: 1 }]);
     const saved: any[] = [];
     productoRepo.save.mockImplementation(async (value) => {
       const product = { id: 60 + saved.length, ...value, tracking: [] };

@@ -1,3 +1,4 @@
+import { enGrupos } from '../common/en-grupos';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { debitBalanceSign, isPrestamoClienteConcept } from '../gastos/prestamo-cliente';
 import { DEUDA_MANUAL } from '../gastos/deuda-manual';
@@ -22,6 +23,7 @@ import {
   VentaCalc,
 } from './finanzas-calc';
 import { gastoPenCents } from './finanzas.service';
+import { formatProductDisplay } from '../common/product-name.util';
 
 export type FiltrosAnalisis = {
   from: string;
@@ -118,52 +120,112 @@ export class FinanzasAnalisisService {
     return data;
   }
 
-  private async cargarBase() {
-    const ventas: VentaRow[] = await this.dataSource.query(`
+  private async cargarBase(f: FiltrosAnalisis) {
+    // Lecturas independientes en grupos: en serie eran 14 viajes a la base remota.
+    const consultar = (sql: string, parametros?: any[]) => (): Promise<any[]> => this.dataSource.query(sql, parametros);
+    const [
+      ventas, pagosRows, eventos, cuentas, costosVinculados, reembolsos,
+      gastosPeriodo, movimientos, eventosReembolso, gastosPorCuenta, movimientosPorCuenta,
+      reembolsosPorCuenta, productosCapital, obligaciones,
+    ] = await enGrupos([
+      consultar(`
       SELECT v.id, v."productoId", v."fechaVenta"::text AS "fechaVenta", v."precioVenta", v.ganancia, v."costoPendiente", v."costoDevuelto", v."precioDevuelto",
              v."estadoComercial", v."conciliacionHistorica", v.vendedor, v.cantidad, v."ventaRapida",
              p.tipo, p."codigoInventario",
-             NULLIF(trim(concat_ws(' ', d.gama, d.procesador, d.tamano, d.modelo, d.almacenamiento, d."descripcionOtro")), '') AS nombre
+             json_build_object('gama', d.gama, 'procesador', d.procesador, 'generacion', d.generacion, 'numero', d.numero, 'modelo', d.modelo, 'tamano', d.tamano, 'almacenamiento', d.almacenamiento, 'ram', d.ram, 'conexion', d.conexion, 'descripcionOtro', d."descripcionOtro") AS detalle
         FROM venta v
         JOIN producto p ON p.id = v."productoId"
-        LEFT JOIN producto_detalle d ON d.id = p."detalleId"`);
-    const pagosRows: any[] = await this.dataSource.query(`
+        LEFT JOIN producto_detalle d ON d.id = p."detalleId"`),
+      consultar(`
       SELECT p.id, p.venta_id AS "ventaId", p.adelanto_id AS "adelantoId", p.monto_pen AS "montoPen", p.fecha_pago::text AS "fechaPago",
              p.requiere_liquidacion AS "requiereLiquidacion", p.comision_estimada AS "comisionEstimada", p.anulado_at AS "anuladoAt",
              p.saldo_convertido AS "saldoConvertido", p.origen, p.verificado, p.estado, p.es_adelanto AS "esAdelanto", p.metodo, p.cuenta_receptora_id AS "cuentaId",
              p.fecha_liquidacion_estimada::text AS "fechaLiquidacionEstimada"
-        FROM venta_pagos p WHERE p.anulado_at IS NULL`);
-    const eventos: any[] = await this.dataSource.query(`
+        FROM venta_pagos p WHERE p.anulado_at IS NULL`),
+      consultar(`
       SELECT l.id, l.pago_id AS "pagoId", l.tipo, l.fecha::text AS fecha, l.monto_bruto AS "montoBruto", l.comision,
              l.monto_neto AS "montoNeto", l.cuenta_id AS "cuentaId"
-        FROM pago_liquidaciones l JOIN venta_pagos p ON p.id = l.pago_id WHERE p.anulado_at IS NULL`);
-    const cuentas: any[] = await this.dataSource.query(
+        FROM pago_liquidaciones l JOIN venta_pagos p ON p.id = l.pago_id WHERE p.anulado_at IS NULL`),
+      consultar(
       `SELECT id, codigo, nombre, tipo, moneda, legacy_codigo AS "legacyCodigo", activo FROM cuentas_financieras ORDER BY tipo, nombre`,
-    );
-    const costosVinculados: any[] = await this.dataSource.query(`
+      ),
+      consultar(`
       SELECT g.id, g.venta_vinculada_id AS "ventaId", g.producto_vinculado_id AS "productoId", g.clasificacion_financiera AS clasificacion,
              g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.fecha::text AS fecha
         FROM gastos g
        WHERE g.deleted_at IS NULL AND g.clasificacion_financiera IN ('costo_directo', 'comision_venta')
-         AND (g.venta_vinculada_id IS NOT NULL OR g.producto_vinculado_id IS NOT NULL)`);
-    const reembolsos: any[] = await this.dataSource.query(`
+         AND (g.venta_vinculada_id IS NOT NULL OR g.producto_vinculado_id IS NOT NULL)`),
+      consultar(`
       SELECT r.id, r.producto_id AS "productoId", r.estado, r.tipo_reclamo AS "tipoReclamo", r.moneda, r.tipo_cambio_compra AS "tipoCambioCompra",
              r.costo_original AS "costoOriginal", r.gastos_adicionales AS "gastosAdicionales", r.monto_reclamado AS "montoReclamado",
              r.monto_aprobado AS "montoAprobado", r.fecha_cierre::text AS "fechaCierre", r.fecha_incidencia::text AS "fechaIncidencia",
              COALESCE((SELECT sum(e.monto_pen) FROM reembolso_eventos e WHERE e.reembolso_id = r.id AND e.tipo = 'recibido'), 0) AS "recibidoPen"
-        FROM reembolsos r`);
+        FROM reembolsos r`),
+      consultar(
+      `
+      SELECT g.id, g.fecha::text AS fecha, g.concepto, g.metodo_pago AS "metodoPago", g.tarjeta, g.tarjeta_pago AS "tarjetaPago",
+             g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.clasificacion_financiera AS clasificacion,
+             g.notas, g.sale_id AS "saleId"
+        FROM gastos g
+       WHERE g.deleted_at IS NULL AND g.fecha BETWEEN $1 AND $2 AND g.concepto NOT IN ($3, 'tipocambio')`,
+      [f.from, f.to, DEUDA_MANUAL],
+    ),
+      consultar(
+      `
+      SELECT id, fecha::text AS fecha, tipo, cuenta_origen_id AS origen, cuenta_destino_id AS destino, monto_pen AS "montoPen"
+        FROM movimientos_financieros WHERE anulado_at IS NULL AND fecha BETWEEN $1 AND $2`,
+      [f.from, f.to],
+    ),
+      consultar(
+      `
+      SELECT e.id, e.fecha::text AS fecha, e.monto_pen AS "montoPen", e.cuenta_id AS "cuentaId"
+        FROM reembolso_eventos e WHERE e.tipo = 'recibido' AND e.fecha BETWEEN $1 AND $2`,
+      [f.from, f.to],
+    ),
+      consultar(`
+      SELECT g.tarjeta, g.metodo_pago AS "metodoPago", g.concepto,
+             sum(COALESCE(g.monto_pen, CASE WHEN g.moneda = 'USD' THEN g.monto * COALESCE(g.tasa_usd_pen, 0) ELSE g.monto END)) AS total
+        FROM gastos g
+       WHERE g.deleted_at IS NULL AND g.sale_id IS NULL AND COALESCE(g.notas, '') NOT LIKE '\\_\\_SALE\\_%' AND COALESCE(g.notas, '') NOT LIKE '\\_\\_REFUND\\_\\_%'
+         AND g.metodo_pago = 'debito' AND g.concepto <> 'tipocambio'
+       GROUP BY 1, 2, 3`),
+      consultar(`
+      SELECT cuenta_origen_id AS origen, cuenta_destino_id AS destino, tipo, sum(monto_pen) AS total
+        FROM movimientos_financieros WHERE anulado_at IS NULL GROUP BY 1, 2, 3`),
+      consultar(
+      `SELECT cuenta_id AS "cuentaId", sum(monto_pen) AS total FROM reembolso_eventos WHERE tipo = 'recibido' GROUP BY 1`,
+    ),
+      consultar(
+      `
+      SELECT p.id, p.tipo, p."stockActual", p."stockInicial", p."codigoInventario",
+             json_build_object('gama', d.gama, 'procesador', d.procesador, 'generacion', d.generacion, 'numero', d.numero, 'modelo', d.modelo, 'tamano', d.tamano, 'almacenamiento', d.almacenamiento, 'ram', d.ram, 'conexion', d.conexion, 'descripcionOtro', d."descripcionOtro") AS detalle,
+             COALESCE(val."costoTotalProrrateado", val."costoTotal", val."valorSoles" + COALESCE(val."costoEnvioProrrateado", val."costoEnvio", 0)) AS costo,
+             (SELECT t.estado FROM tracking t WHERE t."productoId" = p.id ORDER BY t."updatedAt" DESC, t.id DESC LIMIT 1) AS tracking,
+             EXISTS (SELECT 1 FROM venta v WHERE v."productoId" = p.id AND v."estadoComercial" <> 'cancelada') AS vendido
+        FROM producto p
+        LEFT JOIN producto_valor val ON val.id = p."valorId"
+        LEFT JOIN producto_detalle d ON d.id = p."detalleId"
+       WHERE p."cierreMotivo" IS NULL ${f.tipo ? 'AND lower(p.tipo) = lower($1)' : ''}`,
+      f.tipo ? [f.tipo] : [],
+    ),
+      consultar(`SELECT COALESCE(sum(s.original - COALESCE((
+      SELECT sum(m.monto) FROM cliente_saldo_movimientos m WHERE m.saldo_id=s.id AND m.fecha<=$1),0)),0)::text AS total
+      FROM cliente_saldos s WHERE s.fecha<=$1`,[f.to]),
+    ] as const);
+    for (const fila of [...ventas, ...productosCapital]) {
+      if (fila.detalle) fila.nombre = formatProductDisplay(fila.tipo, fila.detalle);
+      delete fila.detalle;
+    }
     return {
-      ventas,
-      pagosRows,
-      eventos,
-      cuentas,
-      costosVinculados,
-      reembolsos,
+      ventas: ventas as VentaRow[], pagosRows, eventos, cuentas, costosVinculados, reembolsos,
+      gastosPeriodo, movimientos, eventosReembolso, gastosPorCuenta, movimientosPorCuenta,
+      reembolsosPorCuenta, productosCapital, obligacionClientes: obligaciones[0],
     };
   }
 
   private async calcular(f: FiltrosAnalisis) {
-    const base = await this.cargarBase();
+    const base = await this.cargarBase(f);
+    const { gastosPeriodo, movimientos, eventosReembolso, obligacionClientes } = base;
     const incluirNoVerificados = !!f.incluirNoVerificados;
     const hoy = hoyLima();
     const cuentasMap = new Map<
@@ -364,15 +426,6 @@ export class FinanzasAnalisisService {
     const margenNoVerificado = sum(filas, (r) => r.margenNoVerificado || 0);
 
     // — Gastos del periodo por clasificación —
-    const gastosPeriodo: any[] = await this.dataSource.query(
-      `
-      SELECT g.id, g.fecha::text AS fecha, g.concepto, g.metodo_pago AS "metodoPago", g.tarjeta, g.tarjeta_pago AS "tarjetaPago",
-             g.moneda, g.monto, g.monto_pen AS "montoPen", g.tasa_usd_pen AS tasa, g.clasificacion_financiera AS clasificacion,
-             g.notas, g.sale_id AS "saleId"
-        FROM gastos g
-       WHERE g.deleted_at IS NULL AND g.fecha BETWEEN $1 AND $2 AND g.concepto NOT IN ($3, 'tipocambio')`,
-      [f.from, f.to, DEUDA_MANUAL],
-    );
     const esCobroAutomatico = (g: any) =>
       g.saleId != null || /^__SALE_|^__REFUND__/.test(String(g.notas || ''));
     const porClasificacion: Record<
@@ -553,12 +606,6 @@ export class FinanzasAnalisisService {
         });
       }
     }
-    const movimientos: any[] = await this.dataSource.query(
-      `
-      SELECT id, fecha::text AS fecha, tipo, cuenta_origen_id AS origen, cuenta_destino_id AS destino, monto_pen AS "montoPen"
-        FROM movimientos_financieros WHERE anulado_at IS NULL AND fecha BETWEEN $1 AND $2`,
-      [f.from, f.to],
-    );
     for (const m of movimientos) {
       const cents = toCents(m.montoPen);
       if (m.origen)
@@ -578,12 +625,6 @@ export class FinanzasAnalisisService {
           ref: `m${m.id}`,
         });
     }
-    const eventosReembolso: any[] = await this.dataSource.query(
-      `
-      SELECT e.id, e.fecha::text AS fecha, e.monto_pen AS "montoPen", e.cuenta_id AS "cuentaId"
-        FROM reembolso_eventos e WHERE e.tipo = 'recibido' AND e.fecha BETWEEN $1 AND $2`,
-      [f.from, f.to],
-    );
     let recuperacionesReembolso = 0;
     let reembolsosATarjeta = 0;
     for (const e of eventosReembolso) {
@@ -627,7 +668,8 @@ export class FinanzasAnalisisService {
     }
 
     // Saldos por cuenta según registros (todo el historial).
-    const saldos = await this.saldosPorCuenta(
+    const saldos = this.saldosPorCuenta(
+      base,
       cuentasMap,
       cuentaPorLegacy,
       pagos,
@@ -743,7 +785,7 @@ export class FinanzasAnalisisService {
     );
 
     // — Capital inmovilizado —
-    const capital = await this.capitalInmovilizado(f, reembolsosResumen);
+    const capital = this.capitalInmovilizado(base.productosCapital, reembolsosResumen);
     const enReclamacion = sum(
       reembolsosResumen,
       ({ res }) => res.capitalEnReclamoCents,
@@ -854,9 +896,6 @@ export class FinanzasAnalisisService {
         dias: diasEntre(r.v.fechaVenta, hoy),
       }));
 
-    const [obligacionClientes] = await this.dataSource.query(`SELECT COALESCE(sum(s.original - COALESCE((
-      SELECT sum(m.monto) FROM cliente_saldo_movimientos m WHERE m.saldo_id=s.id AND m.fecha<=$1),0)),0)::text AS total
-      FROM cliente_saldos s WHERE s.fecha<=$1`,[f.to]);
     const gananciaNeta =
       gananciaFinalVentas - operativos - financieros - perdidas;
     return {
@@ -1040,7 +1079,8 @@ export class FinanzasAnalisisService {
     };
   }
 
-  private async saldosPorCuenta(
+  private saldosPorCuenta(
+    base: { gastosPorCuenta: any[]; movimientosPorCuenta: any[]; reembolsosPorCuenta: any[] },
     cuentas: Map<
       number,
       CuentaCalc & { nombre: string; legacyCodigo: string | null }
@@ -1068,33 +1108,20 @@ export class FinanzasAnalisisService {
         else add(ev.cuentaId ?? cuentaPago, -ev.netoCents);
       }
     }
-    const gastos: any[] = await this.dataSource.query(`
-      SELECT g.tarjeta, g.metodo_pago AS "metodoPago", g.concepto,
-             sum(COALESCE(g.monto_pen, CASE WHEN g.moneda = 'USD' THEN g.monto * COALESCE(g.tasa_usd_pen, 0) ELSE g.monto END)) AS total
-        FROM gastos g
-       WHERE g.deleted_at IS NULL AND g.sale_id IS NULL AND COALESCE(g.notas, '') NOT LIKE '\\_\\_SALE\\_%' AND COALESCE(g.notas, '') NOT LIKE '\\_\\_REFUND\\_\\_%'
-         AND g.metodo_pago = 'debito' AND g.concepto <> 'tipocambio'
-       GROUP BY 1, 2, 3`);
-    for (const g of gastos) {
+    for (const g of base.gastosPorCuenta) {
       const cents = toCents(g.total);
       add(
         cuentaPorLegacy(g.tarjeta),
         debitBalanceSign(g.concepto) * cents,
       );
     }
-    const movs: any[] = await this.dataSource.query(`
-      SELECT cuenta_origen_id AS origen, cuenta_destino_id AS destino, tipo, sum(monto_pen) AS total
-        FROM movimientos_financieros WHERE anulado_at IS NULL GROUP BY 1, 2, 3`);
     let tieneSaldoInicial = false;
-    for (const m of movs) {
+    for (const m of base.movimientosPorCuenta) {
       if (m.tipo === 'ajuste') tieneSaldoInicial = true;
       if (m.origen) add(Number(m.origen), -toCents(m.total));
       if (m.destino) add(Number(m.destino), toCents(m.total));
     }
-    const reemb: any[] = await this.dataSource.query(
-      `SELECT cuenta_id AS "cuentaId", sum(monto_pen) AS total FROM reembolso_eventos WHERE tipo = 'recibido' GROUP BY 1`,
-    );
-    for (const r of reemb)
+    for (const r of base.reembolsosPorCuenta)
       add(r.cuentaId ? Number(r.cuentaId) : null, toCents(r.total));
     const items = [...cuentas.values()].map((c) => ({
       cuentaId: c.id,
@@ -1117,27 +1144,14 @@ export class FinanzasAnalisisService {
     return { items, tieneSaldoInicial };
   }
 
-  private async capitalInmovilizado(
-    f: FiltrosAnalisis,
+  private capitalInmovilizado(
+    rows: any[],
     reembolsos: Array<{ r: any; res: ReturnType<typeof resumenReembolso> }>,
   ) {
     const enReclamo = new Set(
       reembolsos
         .filter(({ r }) => !ESTADOS_REEMBOLSO_CERRADOS.includes(r.estado) && !esReclamoParcial(r.tipoReclamo))
         .map(({ r }) => Number(r.productoId)),
-    );
-    const rows: any[] = await this.dataSource.query(
-      `
-      SELECT p.id, p.tipo, p."stockActual", p."stockInicial", p."codigoInventario",
-             NULLIF(trim(concat_ws(' ', d.gama, d.procesador, d.tamano, d.modelo, d."descripcionOtro")), '') AS nombre,
-             COALESCE(val."costoTotalProrrateado", val."costoTotal", val."valorSoles" + COALESCE(val."costoEnvioProrrateado", val."costoEnvio", 0)) AS costo,
-             (SELECT t.estado FROM tracking t WHERE t."productoId" = p.id ORDER BY t."updatedAt" DESC, t.id DESC LIMIT 1) AS tracking,
-             EXISTS (SELECT 1 FROM venta v WHERE v."productoId" = p.id AND v."estadoComercial" <> 'cancelada') AS vendido
-        FROM producto p
-        LEFT JOIN producto_valor val ON val.id = p."valorId"
-        LEFT JOIN producto_detalle d ON d.id = p."detalleId"
-       WHERE p."cierreMotivo" IS NULL ${f.tipo ? 'AND lower(p.tipo) = lower($1)' : ''}`,
-      f.tipo ? [f.tipo] : [],
     );
     let inventarioCents = 0;
     let transitoCents = 0;

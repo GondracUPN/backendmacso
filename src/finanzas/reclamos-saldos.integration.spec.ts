@@ -22,6 +22,7 @@ import { ConstanciaVentaOculta1794268800000 } from '../migrations/1794268800000-
 import { DiferenciaSaldoDirecta1794355200000 } from '../migrations/1794355200000-DiferenciaSaldoDirecta';
 import { AnulacionVentaSinPerdida1794441600000 } from '../migrations/1794441600000-AnulacionVentaSinPerdida';
 import { CorregirSaldoJorge478SinCobro1794528000000 } from '../migrations/1794528000000-CorregirSaldoJorge478SinCobro';
+import { ReflejarPagosPedidoEnGastos1797897600000 } from '../migrations/1797897600000-ReflejarPagosPedidoEnGastos';
 import { repararSaldosReclamoSinCobro } from './reclamo-saldos-reparacion';
 import { reabrirProductoConReclamosAnulados } from './reclamo-producto-disponibilidad';
 import { Inventario } from '../inventario/inventario.entity';
@@ -1196,6 +1197,73 @@ suite('Reclamos y saldos: PostgreSQL aislado', () => {
       await pago(v, 1000 - pagado);
       expect((await svc.findLatestByProductos([p.id]))[0]).toMatchObject({ deudaCliente: 0, estadoPagoCliente: 'pagado' });
     }
+  });
+  const deudaPedido = async (precio = 1000) => {
+    const c = await cliente(), p = await producto();
+    const v = await servicioVentas().create({ productoId: p.id, vendedor: 'Gonzalo (' + c.nombre + ')',
+      precioVenta: precio, fechaVenta: dia, pedidoSinPago: true, incomeBank: 'efectivo',
+      incomeParts: [{ type: 'cash', amount: precio }], operacionKey: key() }, userId);
+    const id = (await ds.getRepository(Gasto).findOneByOrFail({ saleId: v.id })).id;
+    return { c, v, fila: () => ds.getRepository(Gasto).findOneByOrFail({ id }) };
+  };
+  it('pagar un pedido desde la venta descuenta la deuda en Gastos y anularlo la restituye', async () => {
+    const { v, fila } = await deudaPedido();
+    const primero = await pago(v, 400);
+    expect(await fila()).toMatchObject({ salePaymentType: 'cash', saleReceivedAmount: '400.00', salePaidAt: '2026-10-11',
+      salePaymentHistory: [{ amount: 400, paidAt: '2026-10-11', pagoId: primero.id, bank: 'bcp' }] });
+    await pago(v, 600);
+    expect((await fila()).saleReceivedAmount).toBe('1000.00');
+    await ledger.sincronizarIngresosVenta(v.id);
+    expect(await ds.getRepository(VentaPago).countBy({ ventaId: v.id })).toBe(2);
+    await ledger.anularPago(primero.id, 'error');
+    expect((await fila()).saleReceivedAmount).toBe('600.00');
+  });
+  it('un pago hecho desde la venta se convierte en saldo a favor una sola vez', async () => {
+    const { c, v } = await deudaPedido();
+    await pago(v, 400);
+    expect((await saldos.historial(c.id)).ventas.find(x => x.ventaId === v.id)).toMatchObject({ pagado: '400.00', deudaConfirmada: '600.00' });
+    await fin.crearReembolso({ productoId: v.productoId, motivo: 'No llegó a Eshopex.', fechaIncidencia: '2026-11-13' }, userId);
+    expect((await saldos.historial(c.id)).disponible).toBe('400.00');
+  });
+  it('un pago en una venta sin cliente no toca el efectivo por depositar', async () => {
+    const { v, fila } = await deudaPedido();
+    await ds.getRepository(Venta).update(v.id, { clienteId: null, vendedor: 'Gonzalo' });
+    await pago(v, 1000);
+    expect((await fila()).saleReceivedAmount).toBe('0.00');
+  });
+  it('aplicar saldo a favor reduce la deuda del pedido en Gastos', async () => {
+    const { c } = await conSaldo(300), { v, fila } = await deudaPedido();
+    await ds.getRepository(Venta).update(v.id, { clienteId: c.id });
+    await aplicar(v, 300);
+    expect(await fila()).toMatchObject({ monto: '700.00', saleReceivedAmount: '0.00' });
+  });
+  it('la reparación refleja pagos anteriores una sola vez y no duplica cobros hechos en Gastos', async () => {
+    const roto = await deudaPedido(), parcial = await deudaPedido(), cobrado = await deudaPedido(),
+      anulado = await deudaPedido(), propio = await deudaPedido();
+    const pagos = new Map<number, number>();
+    for (const { v } of [roto, parcial, cobrado, anulado, propio]) pagos.set(v.id, (await pago(v, 1000)).id);
+    const estado = async (x: typeof roto, saleReceivedAmount: string, salePaymentHistory: any = null) =>
+      ds.getRepository(Gasto).update((await x.fila()).id, { saleReceivedAmount, salePaymentHistory, salePaidAt: null });
+    await estado(roto, '0.00');
+    await estado(parcial, '300.00', [{ amount: 300, paidAt: '2026-10-12', bank: 'bcp' }]);
+    await estado(cobrado, '1000.00', [{ amount: 1000, paidAt: '2026-10-12', bank: 'bcp' }]);
+    await ledger.anularPago(pagos.get(anulado.v.id)!, 'error');
+    await estado(anulado, '0.00');
+    await estado(propio, '0.00');
+    await ds.getRepository(Venta).update(propio.v.id, { clienteId: null, vendedor: 'Gonzalo' });
+    const qr = ds.createQueryRunner();
+    try {
+      for (let i = 0; i < 2; i++) {
+        await new ReflejarPagosPedidoEnGastos1797897600000().up(qr);
+        expect(await roto.fila()).toMatchObject({ saleReceivedAmount: '1000.00', salePaidAt: '2026-10-11',
+          salePaymentHistory: [{ amount: 1000, paidAt: '2026-10-11', pagoId: pagos.get(roto.v.id), bank: 'bcp' }] });
+        expect((await parcial.fila()).saleReceivedAmount).toBe('1000.00');
+        expect((await parcial.fila()).salePaymentHistory).toHaveLength(2);
+        expect((await cobrado.fila()).salePaymentHistory).toHaveLength(1);
+        expect((await anulado.fila()).saleReceivedAmount).toBe('0.00');
+        expect((await propio.fila()).saleReceivedAmount).toBe('0.00');
+      }
+    } finally { await qr.release(); }
   });
   it('solo suma deuda confirmada y no atribuye ventas propias antiguas al cliente actual del producto', async () => {
     const c = await cliente(), historica = await venta(c.id, 30000), p = await producto();

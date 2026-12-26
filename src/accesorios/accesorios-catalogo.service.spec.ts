@@ -65,6 +65,42 @@ describe('selección comercial de accesorios', () => {
     expect((fetch as jest.Mock).mock.calls.map(([, options]) => JSON.parse(options.body).product.stock)).toEqual([17, 16, 16]);
     expect((await service.list())[0].stockEnviado).toBe(16);
   });
+  test('reenvía solo lo que cambió de los elegidos, incluso agotados', async () => {
+    const { service, row, operativo } = fixture();
+    const otro = { ...row, nombre: 'Cargador', referenciaId: null, producto: { id: 12 }, lotes: [{ id: 12 }] };
+    operativo.mockResolvedValue([row, otro]);
+    const [cable, cargador] = await service.list();
+    await service.select([cable.key, cargador.key], true);
+    (fetch as jest.Mock).mockClear();
+    const enviados = () => (fetch as jest.Mock).mock.calls.map(([, options]) => JSON.parse(options.body));
+    await service.resend([cable.key, cargador.key]);
+    expect(fetch).not.toHaveBeenCalled(); // Nada cambió.
+    row.nombre = 'Cable USB-C 2 m'; row.disponible = 0; otro.nombre = 'Cargador 20W';
+    // El envío automático no impone el nombre, y el cambio sigue pendiente.
+    await service.synchronize();
+    expect(enviados().every((body) => body.updateFields === undefined)).toBe(true);
+    expect((await service.list()).map((item) => item.cambios)).toEqual([['nombre'], ['nombre']]);
+    (fetch as jest.Mock).mockClear();
+    (fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ accessorySnapshot: true, appliedFields: ['title'] }) });
+    const result = await service.resend([cable.key]);
+    expect(enviados()).toEqual([expect.objectContaining({ updateFields: ['title'],
+      product: expect.objectContaining({ sku: `acc-${cable.key}`, title: 'Cable USB-C 2 m', stock: 0, selected: true }) })]);
+    expect(result.map((item) => item.cambios)).toEqual([[], ['nombre']]);
+    await service.resend([cable.key]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  test('un catálogo sin actualizar o caído deja el cambio pendiente y permite reintentar', async () => {
+    const { service, row } = fixture();
+    const [entry] = await service.list();
+    await service.select([entry.key], true);
+    row.precioPublicado = 30;
+    expect((await service.resend([entry.key]))[0]).toMatchObject({ cambios: ['precio'], error: expect.stringContaining('necesita actualizarse') });
+    (fetch as jest.Mock).mockRejectedValueOnce(new Error('Sin conexión'));
+    expect((await service.resend([entry.key]))[0]).toMatchObject({ cambios: ['precio'], error: 'Sin conexión' });
+    (fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ accessorySnapshot: true, appliedFields: ['price'] }) });
+    const [listo] = await service.resend([entry.key]);
+    expect(listo.cambios).toEqual([]); expect(listo.error).toBeNull();
+  });
   test('sincroniza al completar o quitar modelos de un accesorio enviado, sin cambiar su stock', async () => {
     const { service, row } = fixture();
     row.lotes = [{ id: 10, detalle: { modelosCompatibles: [' iPad Pro 11″ (M4) ', 'iPad Pro 13″ (M4)'] } }];

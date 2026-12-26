@@ -11,6 +11,19 @@ import { ProductoAccesoriosStock } from '../inventario/producto-accesorios-stock
 import { accesorioParaCatalogo, lotesDeAccesoriosStock } from '../inventario/accesorios-stock';
 import { accessoryUnitCost } from '../producto/accessory-cost';
 
+// Datos que el catálogo puede editar por su cuenta: solo se le imponen si cambiaron en Servicios.
+const CAMPOS_EDITABLES = { title: 'nombre', price: 'precio', productCondition: 'estado' } as const;
+type CampoEditable = keyof typeof CAMPOS_EDITABLES;
+const camposEditables = Object.keys(CAMPOS_EDITABLES) as CampoEditable[];
+const valoresEditables = (payload: Record<string, any>) =>
+  Object.fromEntries(camposEditables.map((campo) => [campo, payload[campo] == null ? null : String(payload[campo])]));
+function camposCambiados(state: AccesorioCatalogo | undefined, payload: Record<string, any>) {
+  const aplicado = state?.aplicado ?? (state?.payload ? valoresEditables(state.payload) : null);
+  if (!aplicado) return [];
+  const actual = valoresEditables(payload);
+  return camposEditables.filter((campo) => (aplicado[campo] ?? null) !== actual[campo]);
+}
+
 function modelosParaCatalogo(
   lotes: { detalle?: { modelosCompatibles?: string[] } | null }[],
   compatibilidadReferencia?: string | null,
@@ -117,12 +130,13 @@ export class AccesoriosCatalogoService implements OnModuleInit, OnModuleDestroy 
 
   async list() {
     const [groups, states] = await Promise.all([this.groups(), this.ds.getRepository(AccesorioCatalogo).find()]);
-    return groups.map(({ key, row, faltantes }) => {
+    return groups.map(({ key, row, payload, faltantes }) => {
       const state = states.find((item) => item.key === key);
+      const enviado = !!state?.payload?.selected && !!state?.syncHash;
       return { key, nombre: row.nombre, comprador: row.comprador, disponible: row.disponible, productoId: row.producto.id,
         stockEnviado: state?.payload?.selected === true ? state.payload.stock : null,
         referenciaId: row.referenciaId, codigos: row.codigos, faltantes, seleccionado: state?.seleccionado ?? false,
-        enviado: !!state?.payload?.selected && !!state?.syncHash, error: state?.error,
+        enviado, cambios: enviado ? camposCambiados(state, payload).map((campo) => CAMPOS_EDITABLES[campo]) : [], error: state?.error,
         sincronizadoAt: state?.sincronizadoAt };
     });
   }
@@ -148,11 +162,18 @@ export class AccesoriosCatalogoService implements OnModuleInit, OnModuleDestroy 
     return this.list();
   }
 
-  async synchronize(forzarSeleccionados = false) {
+  // Reenvía de los elegidos solo lo que cambió o quedó sin enviar; no altera la selección.
+  async resend(keys: string[]) {
+    await this.synchronize(keys);
+    return this.list();
+  }
+
+  // true repite el envío de todos los seleccionados; una lista de claves aplica los cambios de nombre, precio y estado de esos.
+  async synchronize(forzarSeleccionados: boolean | string[] = false) {
     if (this.running) {
       if (!forzarSeleccionados) return;
       await this.running;
-      return this.synchronize(true);
+      return this.synchronize(forzarSeleccionados);
     }
     try {
       this.running = this.ds.transaction(async (em) => {
@@ -183,13 +204,16 @@ export class AccesoriosCatalogoService implements OnModuleInit, OnModuleDestroy 
           // Las fotos se suben en el catálogo para aplicar su marca de agua.
           delete (payload as any).images;
           const hash = operationHash(payload);
-          if (hash === state.syncHash && !(forzarSeleccionados && state.seleccionado)) continue;
+          const updateFields = selected && Array.isArray(forzarSeleccionados) && forzarSeleccionados.includes(state.key)
+            ? camposCambiados(state, payload) : [];
+          const reintentar = Array.isArray(forzarSeleccionados) ? forzarSeleccionados.includes(state.key) && !!state.error : forzarSeleccionados;
+          if (hash === state.syncHash && !updateFields.length && !(state.seleccionado && reintentar)) continue;
           try {
             const url = process.env.CATALOG_SYNC_URL;
             if (!url) throw new Error('CATALOG_SYNC_URL no configurado.');
             const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(10000),
               headers: { 'Content-Type': 'application/json', 'x-idempotency-key': randomUUID(), ...catalogSyncHeaders() },
-              body: JSON.stringify({ event: 'accessory.snapshot', product: payload }) });
+              body: JSON.stringify({ event: 'accessory.snapshot', product: payload, ...(updateFields.length ? { updateFields } : {}) }) });
             if (!response.ok) {
               // Muestra el motivo que devuelve el catálogo (p. ej. un error de base de datos) para diagnosticarlo.
               const body = await response.text().catch(() => '');
@@ -200,9 +224,16 @@ export class AccesoriosCatalogoService implements OnModuleInit, OnModuleDestroy 
             }
             const result = await response.json();
             if (result?.accessorySnapshot !== true) throw new Error('El receptor del catálogo necesita la actualización de accesorios.');
+            const confirmados: string[] = Array.isArray(result.appliedFields) ? result.appliedFields : [];
+            const actual = valoresEditables(payload);
+            const aplicado = { ...(state.aplicado ?? valoresEditables(state.payload ?? payload)) };
+            // Solo avanza lo que el catálogo confirma; el resto sigue pendiente de reenviar.
+            if (selected) for (const campo of camposEditables) if (confirmados.includes(campo)) aplicado[campo] = actual[campo];
+            state.aplicado = aplicado;
             state.payload = payload; state.syncHash = hash; state.sincronizadoAt = new Date();
             state.error = state.seleccionado && group?.faltantes.length ? `Falta ${group.faltantes.join(', ')}.`
-              : state.seleccionado && group && !hasStock && !previouslySent ? 'Sin stock disponible para enviar al catálogo.' : null;
+              : state.seleccionado && group && !hasStock && !previouslySent ? 'Sin stock disponible para enviar al catálogo.'
+              : updateFields.some((campo) => !confirmados.includes(campo)) ? 'El catálogo necesita actualizarse para aplicar los cambios de nombre, precio o estado.' : null;
           } catch (error) { state.error = String(error.message || 'No se pudo sincronizar.'); }
           await repo.save(state);
         }

@@ -263,7 +263,7 @@ export class GastosService {
           await this.syncIncomeItf(ingreso, repo);
           return ingreso;
         })
-      : await this.repo.save(gasto);
+      : await this.repo.save(gasto, { transaction: false });
 
     // Auto-upsert de programación para gastos mensuales/recurrentes
     if (gasto.concepto === 'gastos_recurrentes') {
@@ -903,7 +903,7 @@ export class GastosService {
         await repo.remove(g);
       });
     } else {
-      await this.repo.remove(g);
+      await this.repo.remove(g, { transaction: false });
     }
     return { ok: true };
   }

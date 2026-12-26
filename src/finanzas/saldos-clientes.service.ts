@@ -246,10 +246,14 @@ export class SaldosClientesService {
       }));
     return rows.filter((g) => !registrados.some((p) => p.gastoId === g.id));
   }
+  /** Cobrado en la fila de Gastos sin contar los cobros con pagoId: esos ya suman en el libro de pagos. */
   private ingresoRecibido(g: Gasto): number {
     if (!g.salePaymentType || g.salePaymentType === 'direct')
       return toCents(g.monto);
-    return toCents(g.saleReceivedAmount);
+    const enLibro = (g.salePaymentHistory || [])
+      .filter((h) => h.pagoId && !h.cancelledAt)
+      .reduce((n, h) => n + toCents(h.amount), 0);
+    return Math.max(0, toCents(g.saleReceivedAmount) - enLibro);
   }
   private async pagosConCobroExplicito(m: EntityManager, pagos: VentaPago[], venta: Venta) {
     const ids = pagos.filter(p => p.origen === 'ingreso_venta' && p.gastoId).map(p => p.gastoId!);
@@ -273,7 +277,7 @@ export class SaldosClientesService {
     for (const g of ingresos) {
       if (g.notas !== '__SALE_CREDIT_DIFFERENCE__:' + v.id) continue;
       const candidatos = pagos.filter(p => !p.gastoId && p.idempotencyKey?.startsWith('extra:') &&
-        toCents(p.montoPen) === this.ingresoRecibido(g) &&
+        toCents(p.montoPen) === toCents(g.salePaymentType === 'direct' ? g.monto : g.saleReceivedAmount) &&
         g.salePaymentHistory?.some(h => h.pagoId === p.id));
       if (candidatos.length !== 1) continue;
       await m.getRepository(VentaPago).update(candidatos[0].id, { gastoId: g.id });
@@ -900,7 +904,8 @@ export class SaldosClientesService {
       } else if (ingresos.length) {
         let reducir = toCents(dto.monto);
         for (const ingreso of ingresos) {
-          if (!['debt', 'card'].includes(ingreso.salePaymentType || ''))
+          // La venta tiene cliente: 'cash' también es deuda suya, no efectivo por depositar.
+          if (!['debt', 'card', 'cash'].includes(ingreso.salePaymentType || ''))
             continue;
           const parte = Math.min(
             reducir,

@@ -11,6 +11,9 @@ export class SeleccionCatalogoDto {
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(200) @IsString({ each: true }) @MaxLength(100, { each: true }) keys: string[];
   @IsBoolean() seleccionado: boolean;
 }
+export class ReenvioCatalogoDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(200) @IsString({ each: true }) @MaxLength(100, { each: true }) keys: string[];
+}
 @Controller('accesorios/catalogo')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles('admin')
@@ -18,6 +21,7 @@ export class AccesoriosCatalogoController {
   constructor(private readonly svc: AccesoriosCatalogoService) {}
   @Get() list() { return this.svc.list(); }
   @Post('seleccion') select(@Body() dto: SeleccionCatalogoDto) { return this.svc.select(dto.keys, dto.seleccionado); }
+  @Post('reenviar') resend(@Body() dto: ReenvioCatalogoDto) { return this.svc.resend(dto.keys); }
   @Post('sincronizar') async synchronize() { await this.svc.synchronize(true); return this.svc.list(); }
 }
 
