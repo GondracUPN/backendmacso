@@ -84,6 +84,14 @@ export class Producto {
   @Column({ type: 'boolean', default: false })
   despachoCasillero: boolean;
 
+  // Delivery pagado para traer la compra (S/, su parte si el viaje trajo varias).
+  // Aparte de costoEnvio y costoTotal: no cambia el costo ni la ganancia.
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  entregaMedio?: 'taxi' | 'metropolitano' | null;
+
+  @Column('decimal', { precision: 12, scale: 2, nullable: true })
+  entregaCosto?: number | null;
+
   // 'venta_rapida' = accesorio sin inventario previo creado al registrar una venta rápida.
   @Column({ type: 'varchar', length: 30, nullable: true })
   origen?: string | null;

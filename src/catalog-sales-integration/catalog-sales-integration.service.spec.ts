@@ -117,6 +117,43 @@ describe('CatalogSalesIntegrationService.confirm', () => {
     expect(queries.some(({ sql, params }) => sql.includes("'confirmed'") && params[1] === 91)).toBe(true);
   });
 
+  it('guarda la entrega aparte del precio al confirmar', async () => {
+    const { service, ventaService, dataSource, queries } = makeService();
+    const base = dataSource.query.getMockImplementation()!;
+    dataSource.query.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const rows = await base(sql, params);
+      return sql.includes('WHERE "id" = $1 LIMIT 1') ? [{ ...event, payload: { deliveryCost: 40 } }] as any : rows;
+    });
+
+    await service.confirm(event.id, 3.75, 'bcp');
+
+    expect(ventaService.update).toHaveBeenCalledWith(91, expect.objectContaining({ precioVenta: 2200 }));
+    expect(ventaService.update).toHaveBeenCalledWith(91, expect.not.objectContaining({ entregaCobrada: expect.anything() }));
+    expect(queries.find(({ sql }) => sql.includes('"entregaCobrada"'))?.params).toEqual([91, 40]);
+  });
+
+  it('guarda lo que costó el delivery aparte de lo cobrado', async () => {
+    const { service, ventaService, queries } = makeService();
+    await service.confirm(event.id, 3.75, 'bcp', undefined, undefined, {}, { medio: 'metropolitano', costo: 50 });
+    expect(queries.find(({ sql }) => sql.includes('"entregaCosto"'))?.params).toEqual([91, 'metropolitano', 7]);
+    expect(ventaService.update).toHaveBeenCalledWith(91, expect.objectContaining({ precioVenta: 2200 }));
+  });
+
+  it('un taxi sin importe no registra la venta ni la marca como fallida', async () => {
+    const { service, ventaService, queries } = makeService();
+    await expect(service.confirm(event.id, 3.75, 'bcp', undefined, undefined, {}, { medio: 'taxi' })).rejects.toThrow('taxi');
+    expect(ventaService.update).not.toHaveBeenCalled();
+    expect(ventaService.create).not.toHaveBeenCalled();
+    expect(queries.some(({ sql }) => sql.includes("'failed'"))).toBe(false);
+  });
+
+  it('al revender sin entrega limpia la de la venta anulada', async () => {
+    const { service, queries } = makeService();
+    await service.confirm(event.id, 3.75, 'bcp');
+    expect(queries.find(({ sql }) => sql.includes('"entregaCosto"'))?.params).toEqual([91, null, null]);
+    expect(queries.find(({ sql }) => sql.includes('"entregaCobrada"'))?.params).toEqual([91, null]);
+  });
+
   it('recrea la venta si la anulacion ya la habia eliminado', async () => {
     const { service, ventaService, queries } = makeService({
       updateError: new NotFoundException('Venta 91 no encontrada'),
@@ -394,6 +431,34 @@ describe('CatalogSalesIntegrationService venta editada en el catalogo', () => {
     expect(ventaService.update).toHaveBeenCalledWith(91, { precioVenta: 2350, fechaVenta: '2026-09-03' });
     expect(originalUpdate(queries)).toHaveLength(1);
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('cambia solo la entrega cobrada sin tocar el precio ni los cobros de la venta', async () => {
+    const confirmacionAccesoriosStock = { accesoriosStockIds: [], desgloseAccesorios: [] };
+    const { service, ventaService, queries } = makeService(
+      { id: 'created-1', status: 'confirmed', remoteVentaId: 91, payload: { amount: 2350, soldAt: payload.soldAt, confirmacionAccesoriosStock } },
+      { updateError: new BadRequestException('Pagos combinados') },
+    );
+
+    await expect(service.receive('upd-evt', { ...payload, deliveryCost: 40 })).resolves.toMatchObject({ status: 'update_applied' });
+
+    expect(ventaService.update).not.toHaveBeenCalled();
+    expect(queries.some(({ sql }) => sql.includes('"entregaCosto"'))).toBe(false); // conserva lo gastado
+    expect(queries.find(({ sql }) => sql.includes('"entregaCobrada"'))?.params).toEqual([91, 40]);
+    expect(JSON.parse(originalUpdate(queries)[0].params[3] as string)).toMatchObject({ amount: 2350, deliveryCost: 40 });
+  });
+
+  it('quita la entrega y actualiza el precio en la misma edicion', async () => {
+    const { service, ventaService, queries } = makeService({ id: 'created-1', status: 'confirmed', remoteVentaId: 91, payload: { amount: 2200, deliveryCost: 40 } });
+    await service.receive('upd-evt', { ...payload, deliveryCost: null });
+    expect(ventaService.update).toHaveBeenCalledWith(91, { precioVenta: 2350, fechaVenta: '2026-09-03' });
+    expect(queries.find(({ sql }) => sql.includes('"entregaCobrada"'))?.params).toEqual([91, null]);
+  });
+
+  it('rechaza una entrega invalida antes de guardar nada', async () => {
+    const { service, queries } = makeService(null);
+    await expect(service.receive('evt', { ...payload, eventType: 'sale.created', deliveryCost: -1 })).rejects.toThrow('entrega');
+    expect(queries).toHaveLength(0);
   });
 
   it('aplica cada edicion aunque el catalogo repita el mismo eventId', async () => {

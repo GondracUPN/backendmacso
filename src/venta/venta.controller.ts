@@ -23,6 +23,7 @@ import { CreateVentaAdelantoDto } from './dto/create-venta-adelanto.dto';
 import { CompleteVentaAdelantoDto } from './dto/complete-venta-adelanto.dto';
 import { AddVentaAdelantoCuotaDto } from './dto/add-venta-adelanto-cuota.dto';
 import { CancelVentaAdelantoDto } from './dto/cancel-venta-adelanto.dto';
+import { EntregaRealDto } from '../common/entrega';
 import { EntregaPedidoDto } from './dto/entrega-pedido.dto';
 import { AnularVentaDto, DevolverVentaDto, EliminarVentaDto } from './dto/devolver-venta.dto';
 import { CurrentUser, JwtUserPayload } from '../auth/decorators/current-user.decorator';
@@ -219,6 +220,12 @@ export class VentaController {
   @Get(':id')
   async one(@Param('id', ParseIntPipe) id: number) {
     return ventaConDesglose(await this.svc.findOne(id));
+  }
+
+  @Roles('admin')
+  @Patch(':id/delivery')
+  registrarEntrega(@Param('id', ParseIntPipe) id: number, @Body() dto: EntregaRealDto) {
+    return this.svc.registrarEntrega(id, dto);
   }
 
   @Get(':id/cobros')

@@ -1,3 +1,5 @@
+import { entregaReal, repartirEntrega } from '../common/entrega';
+import { EntregaCompraDto, ResumenEntregaDto } from './dto/entrega-compra.dto';
 import { lockAccessoryTopology } from '../venta/accessory-locks';
 import { fotoColumnas, guardarCambios } from '../common/guardar-cambios';
 import { enGrupos } from '../common/en-grupos';
@@ -527,6 +529,29 @@ export class ProductoService {
       p.valor = v;
     }
     return p;
+  }
+
+  /** Delivery de traer compras: un viaje con varios productos se reparte entre ellos. */
+  async registrarEntrega({ productoIds, ...viaje }: EntregaCompraDto) {
+    const { entregaMedio, entregaCosto } = entregaReal(viaje);
+    const existentes = await this.productoRepo.find({ where: { id: In(productoIds) }, select: { id: true }, loadEagerRelations: false });
+    if (existentes.length !== productoIds.length) throw new NotFoundException('Alguno de los productos ya no existe.');
+    const partes = entregaCosto == null ? null : repartirEntrega(entregaCosto, productoIds.length);
+    const productos = productoIds.map((id, i) => ({ id, entregaMedio, entregaCosto: partes ? partes[i] : null }));
+    // Copias: TypeORM rellena con null, solo en memoria, los campos que no viajan.
+    await this.productoRepo.save(productos.map((p) => ({ ...p })));
+    await this.invalidateListCache();
+    return productos;
+  }
+
+  /** Total gastado en traer compras; cuenta por fecha de recojo o, si no tiene, de compra. */
+  async resumenEntregas({ from, to }: ResumenEntregaDto) {
+    const fecha = `COALESCE((SELECT MAX(t."fechaRecogido") FROM tracking t WHERE t."productoId" = p.id), v."fechaCompra"::date)`;
+    const qb = this.productoRepo.createQueryBuilder('p').leftJoin('p.valor', 'v')
+      .select('COALESCE(SUM(p."entregaCosto"), 0)', 'total').where('p."entregaCosto" IS NOT NULL');
+    if (from) qb.andWhere(`${fecha} >= :from`, { from });
+    if (to) qb.andWhere(`${fecha} <= :to`, { to });
+    return { total: Number((await qb.getRawOne())?.total ?? 0) };
   }
 
   async marcarDespachoCasillero(id: number): Promise<Producto> {

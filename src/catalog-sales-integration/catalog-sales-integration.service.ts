@@ -10,6 +10,7 @@ import { Producto } from '../producto/producto.entity';
 import { VentaService } from '../venta/venta.service';
 import { Card } from '../cards/card.entity';
 import { User } from '../auth/entities/user.entity';
+import { EntregaRealDto, entregaReal } from '../common/entrega';
 import { catalogSyncHeaders } from '../common/catalog-sync-auth';
 import { operationHash } from '../venta/operation-hash';
 import { accessoryAvailable, accessoryOwner } from '../venta/accessory-quote';
@@ -31,6 +32,15 @@ function cantidadCatalogo(cantidad: unknown) {
     throw new BadRequestException('Cantidad inválida en la venta del catálogo.');
   }
   return cantidad;
+}
+
+/** Entrega cobrada al cliente en el catálogo: valor aparte del precio. null = sin entrega. */
+function entregaCatalogo(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100000) {
+    throw new BadRequestException('Costo de entrega inválido en la venta del catálogo.');
+  }
+  return Math.round(value * 100) / 100 || null;
 }
 
 type ConfirmacionAccesoriosStock = { accesoriosStockIds: number[]; desgloseAccesorios: ReturnType<typeof desgloseVentaConAccesorios> };
@@ -180,6 +190,10 @@ export class CatalogSalesIntegrationService {
     return this.ready;
   }
 
+  private guardarEntrega(schema: string, ventaId: number, entrega: number | null) {
+    return this.dataSource.query(`UPDATE "${schema}"."venta" SET "entregaCobrada" = $2 WHERE "id" = $1`, [ventaId, entrega]);
+  }
+
   async receive(eventId: string, payload: any) {
     await this.ensureTable();
     const eventType = String(payload?.eventType || '');
@@ -190,6 +204,7 @@ export class CatalogSalesIntegrationService {
       validarSeleccionAccesoriosStock(payload);
       cantidadCatalogo(payload.cantidad);
     }
+    entregaCatalogo(payload.deliveryCost);
     const catalogSaleId = String(payload?.catalogSaleId || '').trim();
     const sku = String(payload?.sku || '').trim();
     const amount = Number(payload?.amount);
@@ -301,7 +316,7 @@ export class CatalogSalesIntegrationService {
   }
 
   /**
-   * Aplica una venta editada en el catálogo (precio o fecha):
+   * Aplica una venta editada en el catálogo (precio, fecha o entrega cobrada):
    * - alta pendiente o rechazada: se corrigen sus datos para cuando se confirme;
    * - venta confirmada: se actualiza la venta real (recalcula ganancia e ingresos);
    * - venta anulada: no hay nada que actualizar.
@@ -332,6 +347,7 @@ export class CatalogSalesIntegrationService {
         WHERE "id" = $1`,
       [original.id, amount, soldAt, JSON.stringify({
         ...(original.payload || {}), amount, soldAt: soldAt.toISOString(),
+        ...(payload.deliveryCost !== undefined ? { deliveryCost: payload.deliveryCost } : {}),
         ...(confirmacion ? { confirmacionAccesoriosStock: confirmacion } : {}),
       })],
     );
@@ -346,15 +362,25 @@ export class CatalogSalesIntegrationService {
     } else if (original.status === 'confirmed' && original.remoteVentaId) {
       remoteVentaId = Number(original.remoteVentaId);
       try {
-        const sale = await this.ventaService.update(remoteVentaId, {
-          precioVenta: amount,
-          fechaVenta: soldAt.toISOString().slice(0, 10),
-        } as any);
-        const desgloseAccesorios = desgloseVentaConAccesorios(sale);
-        if (desgloseAccesorios.length) confirmacion = {
-          accesoriosStockIds: desgloseAccesorios.filter((item) => item.nombre).map((item) => item.productoId),
-          desgloseAccesorios,
-        };
+        const antes = original.payload || {};
+        const entrega = entregaCatalogo(payload.deliveryCost);
+        // Si solo cambió la entrega no se toca la venta: así funciona también con pagos combinados.
+        const soloEntrega = payload.deliveryCost !== undefined && entrega !== entregaCatalogo(antes.deliveryCost)
+          && Number(antes.amount) === amount && String(antes.soldAt || '').slice(0, 10) === soldAt.toISOString().slice(0, 10);
+        if (soloEntrega) {
+          confirmacion = antes.confirmacionAccesoriosStock;
+        } else {
+          const sale = await this.ventaService.update(remoteVentaId, {
+            precioVenta: amount,
+            fechaVenta: soldAt.toISOString().slice(0, 10),
+          } as any);
+          const desgloseAccesorios = desgloseVentaConAccesorios(sale);
+          if (desgloseAccesorios.length) confirmacion = {
+            accesoriosStockIds: desgloseAccesorios.filter((item) => item.nombre).map((item) => item.productoId),
+            desgloseAccesorios,
+          };
+        }
+        if (payload.deliveryCost !== undefined) await this.guardarEntrega(schema, remoteVentaId, entrega);
         await refreshOriginal(confirmacion);
         status = 'update_applied';
       } catch (err) {
@@ -474,7 +500,7 @@ export class CatalogSalesIntegrationService {
     );
   }
 
-  async confirm(id: string, submittedExchangeRate?: unknown, submittedIncomeBank?: unknown, submittedPaymentType?: unknown, submittedIncomeParts?: unknown, seleccion: SeleccionAccesoriosStock = {}) {
+  async confirm(id: string, submittedExchangeRate?: unknown, submittedIncomeBank?: unknown, submittedPaymentType?: unknown, submittedIncomeParts?: unknown, seleccion: SeleccionAccesoriosStock = {}, entregaPagada?: EntregaRealDto) {
     const event = await this.getEvent(id);
     const schema = process.env.DB_SCHEMA || 'public';
     // Las ediciones se aplican al recibirse; confirmarlas caería en la rama de anulación.
@@ -484,6 +510,8 @@ export class CatalogSalesIntegrationService {
       await this.notifyCatalogStatus(String(event.eventId || ''), event.status, event.payload?.confirmacionAccesoriosStock);
       return event;
     }
+    // Antes del try: un importe mal escrito no debe marcar la venta como fallida.
+    const costoEntrega = entregaReal(entregaPagada);
 
     try {
       if (event.eventType === 'sale.created') {
@@ -547,6 +575,16 @@ export class CatalogSalesIntegrationService {
           await this.supersedePendingCancellationsBefore(schema, event);
         } else {
           sale = await this.ventaService.create(saleData);
+        }
+        const entrega = entregaCatalogo(event.payload?.deliveryCost);
+        // Al reutilizar una venta anulada hay que limpiar la entrega de la anterior.
+        if (entrega !== null || pendingCancellation) await this.guardarEntrega(schema, Number(sale.id), entrega);
+        // Lo gastado va en su propia escritura: las ediciones del catálogo solo cambian lo cobrado.
+        if (costoEntrega.entregaMedio || pendingCancellation) {
+          await this.dataSource.query(
+            `UPDATE "${schema}"."venta" SET "entregaMedio" = $2, "entregaCosto" = $3 WHERE "id" = $1`,
+            [Number(sale.id), costoEntrega.entregaMedio, costoEntrega.entregaCosto],
+          );
         }
         const desgloseAccesorios = desgloseVentaConAccesorios(sale);
         const confirmacion: ConfirmacionAccesoriosStock | null = ids !== undefined || desgloseAccesorios.length ? {

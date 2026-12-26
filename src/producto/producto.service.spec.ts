@@ -71,6 +71,22 @@ describe('ProductoService', () => {
     listar([]);
   });
 
+  it('reparte el delivery de un viaje entre las compras recogidas', async () => {
+    productoRepo.find.mockResolvedValueOnce([{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await service.registrarEntrega({ productoIds: [1, 2, 3], medio: 'metropolitano' });
+    expect(productoRepo.save).toHaveBeenCalledWith([
+      { id: 1, entregaMedio: 'metropolitano', entregaCosto: 2.34 },
+      { id: 2, entregaMedio: 'metropolitano', entregaCosto: 2.33 },
+      { id: 3, entregaMedio: 'metropolitano', entregaCosto: 2.33 },
+    ]);
+  });
+
+  it('no registra el delivery si falta algún producto', async () => {
+    productoRepo.find.mockResolvedValueOnce([{ id: 1 }]);
+    await expect(service.registrarEntrega({ productoIds: [1, 2], medio: 'taxi', costo: 20 })).rejects.toThrow('ya no existe');
+    expect(productoRepo.save).not.toHaveBeenCalled();
+  });
+
   // La carga de un producto usa find por id: responde lo configurado en findOne / findOneOrFail.
   const listar = (lista: any[]) => productoRepo.find.mockImplementation(async ({ where }: any = {}) => (
     where?.id ? [(await productoRepo.findOneOrFail({ where })) ?? (await productoRepo.findOne({ where }))] : lista

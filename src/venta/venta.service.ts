@@ -1,3 +1,4 @@
+import { EntregaRealDto, entregaReal } from '../common/entrega';
 import { pedidoCliente } from './pedido-cliente';
 import { entregaPedido } from './pedido-entrega';
 import { EntregaPedidoDto } from './dto/entrega-pedido.dto';
@@ -1057,6 +1058,14 @@ export class VentaService {
       : await this.adelantoRepo.update({ id: adelantoId, canceladoAt: IsNull() }, marca);
     if (!result.affected) throw new NotFoundException('El pedido no existe o fue anulado.');
     return { ventaId: ventaId ?? null, adelantoId: ventaId ? null : adelantoId, entregado, fechaEntrega: marca.fechaEntregaCliente };
+  }
+
+  /** Costo real del delivery: no toca precio, ganancia ni cobros. */
+  async registrarEntrega(id: number, dto: EntregaRealDto) {
+    const entrega = entregaReal(dto);
+    const result = await this.ventaRepo.update({ id, anuladaAt: IsNull(), estadoComercial: Not('cancelada') }, entrega);
+    if (!result.affected) throw new NotFoundException('La venta no existe o fue anulada.');
+    return { id, ...entrega };
   }
 
   async pedidoSummary() {

@@ -5,6 +5,7 @@ import { ProductoService } from './producto.service';
 import { CreateProductoDto } from './dto/create-producto.dto';
 import { CreateProductoLoteDto } from './dto/create-producto-lote.dto';
 import { CotizarEnvioProductoDto, UpdateProductoDto } from './dto/update-producto.dto';
+import { EntregaCompraDto, ResumenEntregaDto } from './dto/entrega-compra.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -79,6 +80,17 @@ export class ProductoController {
   @Post('recalcular-envios-nueva-tarifa')
   async recalcularEnviosNuevaTarifa(@Body() body?: { cutoffDate?: string }) {
     return this.productoService.recalcularEnviosNuevaTarifa(body?.cutoffDate);
+  }
+
+  @Get('delivery/resumen')
+  resumenEntregas(@Query() dto: ResumenEntregaDto) {
+    return this.productoService.resumenEntregas(dto);
+  }
+
+  @Roles('admin')
+  @Patch('delivery')
+  registrarEntrega(@Body() dto: EntregaCompraDto) {
+    return this.productoService.registrarEntrega(dto);
   }
 
   @Get('personal-eshopex')

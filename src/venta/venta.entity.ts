@@ -56,6 +56,18 @@ export class Venta {
   @Column('decimal', { precision: 12, scale: 2 })
   precioVenta: number; // en S/
 
+  // Entrega que pagó el cliente (llega del catálogo). Valor aparte: no entra en
+  // precioVenta, ganancia ni cobros; sirve para compararlo con lo gastado en transporte.
+  @Column('decimal', { precision: 12, scale: 2, nullable: true })
+  entregaCobrada?: number | null;
+
+  // Lo que costó realmente llevarla (S/). También aparte: no cambia la ganancia.
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  entregaMedio?: 'taxi' | 'metropolitano' | null;
+
+  @Column('decimal', { precision: 12, scale: 2, nullable: true })
+  entregaCosto?: number | null;
+
   @Column({ type: 'int', default: 1 })
   cantidad: number;
 

@@ -52,7 +52,7 @@ export class CatalogSalesIntegrationController {
     return this.service.confirm(id, body?.exchangeRate, body?.incomeBank, body?.paymentType, body?.incomeParts, {
       accesoriosStockIds: body?.accesoriosStockIds,
       accesoriosStockRevision: body?.accesoriosStockRevision,
-    });
+    }, body?.entrega);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
