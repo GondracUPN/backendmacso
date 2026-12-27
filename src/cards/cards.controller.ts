@@ -74,6 +74,17 @@ export class CardsController {
     });
   }
 
+  // Debe ir antes de ':id'.
+  @Patch('order')
+  saveOrder(
+    @CurrentUser() user: JwtUserPayload,
+    @Body() body: { ids: number[]; userId?: number },
+  ) {
+    const uid =
+      user.role === 'admin' && body?.userId ? Number(body.userId) : user.userId;
+    return this.svc.saveOrder(uid, body?.ids);
+  }
+
   @Patch(':id/billing-cycles/:month')
   saveBillingCycle(
     @CurrentUser() user: JwtUserPayload,

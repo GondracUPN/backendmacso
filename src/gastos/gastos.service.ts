@@ -142,7 +142,7 @@ export class GastosService {
 
   private async isConceptAllowed(concepto: string, metodoPago: 'debito' | 'credito', userId: number) {
     if (concepto === 'tipocambio') return metodoPago === 'debito';
-    const allowedDeb = new Set(['comida', 'gusto', 'ingreso', 'itf', 'pago_tarjeta', 'retiro_agente', 'gastos_recurrentes', 'transporte', 'pago_envios', 'cashback', 'bolsa']);
+    const allowedDeb = new Set(['comida', 'gusto', 'ingreso', 'itf', 'pago_tarjeta', 'retiro_agente', 'gastos_recurrentes', 'transporte', 'pago_envios', 'cashback', 'bolsa', 'inversion']);
     const allowedCred = new Set(['comida', 'gusto', 'inversion', 'pago_envios', 'deuda_cuotas', 'gastos_recurrentes', 'desgravamen', 'intereses', 'transporte', 'reinicio', 'cashback']);
     if (metodoPago === 'debito' && allowedDeb.has(concepto)) return true;
     if (metodoPago === 'credito' && allowedCred.has(concepto)) return true;

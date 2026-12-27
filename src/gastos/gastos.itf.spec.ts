@@ -77,6 +77,13 @@ describe('ITF en ingresos', () => {
     expect(repo.manager.transaction).toHaveBeenCalledTimes(1);
   });
 
+  it('acepta inversión en débito para compras de equipos en Lima', async () => {
+    const { service } = makeService();
+    await expect(service.create(7, {
+      concepto: 'inversion', metodoPago: 'debito', moneda: 'PEN', monto: 2500, tarjeta: 'bcp', fecha: '2026-12-20', allowDuplicate: true,
+    } as any)).resolves.toMatchObject({ concepto: 'inversion', metodoPago: 'debito', monto: '2500.00', tarjeta: 'bcp' });
+  });
+
   it('conserva el concepto anterior al editar un movimiento que ya lo tenía', async () => {
     const { service, repo } = makeService();
     const gasto = { id: 4, userId: 7, concepto: 'concepto_anterior', metodoPago: 'debito', moneda: 'PEN', monto: '20.00' };

@@ -38,6 +38,10 @@ export class Card {
   @Column({ name: 'billing_cycles', type: 'jsonb', default: () => "'{}'::jsonb" })
   billingCycles: Record<string, CardBillingCycle>;
 
+  // Posición elegida por el usuario; null = todavía sin ordenar.
+  @Column({ type: 'int', nullable: true })
+  orden?: number | null;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 }

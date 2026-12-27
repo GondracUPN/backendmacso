@@ -27,7 +27,24 @@ export class CardsService {
   ) {}
 
   findMine(userId: number) {
-    return this.repo.find({ where: { userId }, order: { id: 'ASC' } });
+    return this.repo.find({ where: { userId }, order: { orden: { direction: 'ASC', nulls: 'LAST' }, id: 'ASC' } });
+  }
+
+  async saveOrder(userId: number, ids: unknown) {
+    const valid = Array.isArray(ids) && ids.length > 0
+      && ids.every((id) => Number.isInteger(id)) && new Set(ids).size === ids.length;
+    const owned = valid ? new Set((await this.findMine(userId)).map((card) => card.id)) : new Set<number>();
+    if (!valid || !ids.every((id) => owned.has(id))) {
+      throw new BadRequestException('El orden de las tarjetas no es válido.');
+    }
+    // Una sola sentencia: las tarjetas que no vengan en la lista quedan al final.
+    await this.repo.createQueryBuilder()
+      .update(Card)
+      .set({ orden: () => 'array_position(CAST(:ids AS int[]), id)' })
+      .where('user_id = :userId')
+      .setParameters({ userId, ids })
+      .execute();
+    return { ids };
   }
 
   findAllByUser(userId: number) {
@@ -231,6 +248,7 @@ export class CardsService {
         usedPen: +uPen.toFixed(2),
         usedUsd: +uUsd.toFixed(2),
         billingCycles: c.billingCycles,
+        orden: c.orden ?? null,
       };
     });
   }
