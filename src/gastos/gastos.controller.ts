@@ -201,6 +201,15 @@ export class GastosController {
     return this.svc.create(targetUserId, dto);
   }
 
+  @Patch(':id/ajuste-pago')
+  ajustarPago(
+    @CurrentUser() user: JwtUserPayload,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { ciclo: string; accion: string },
+  ) {
+    return this.svc.ajustarPago(user.userId, user.role, id, body?.ciclo, body?.accion);
+  }
+
   // Asigna manualmente una compra con crédito a otra facturación (null = según su fecha)
   @Patch(':id/ciclo')
   setCiclo(

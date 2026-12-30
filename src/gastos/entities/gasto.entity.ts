@@ -116,6 +116,9 @@ export class Gasto {
   @Column({ name: 'ciclo_override', type: 'varchar', length: 7, nullable: true })
   cicloOverride?: string | null;
 
+  @Column({ name: 'ajuste_pago', type: 'jsonb', nullable: true })
+  ajustePago?: { ciclo?: string; tipos?: Record<string, 'normal' | 'anticipado'> } | null;
+
   // Clasificación financiera explícita. Nulo = sin clasificar (no se asume por concepto).
   @Column({ name: 'clasificacion_financiera', type: 'varchar', length: 30, nullable: true })
   clasificacionFinanciera?: string | null;
