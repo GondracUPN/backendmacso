@@ -27,6 +27,16 @@ function quoteFixture() {
   return { service, lots, products, inventory };
 }
 
+test('registra una venta de S/ 800 sin inventar un porcentaje cuando el lote tiene costo cero', async () => {
+  const { service, lots } = quoteFixture();
+  lots.splice(1);
+  Object.assign(lots[0], { stockInicial: 1, stockActual: 1, valor: { costoTotal: 0, valorProducto: 0, monedaCompra: 'PEN' } });
+  const sale = await service.create({ productoId: 101, cantidad: 1, tipoCambio: 3.52,
+    fechaVenta: '2026-12-30', precioVenta: 800 });
+  expect(sale).toMatchObject({ precioVenta: 800, porcentajeGanancia: 0 });
+  expect(lots[0].stockActual).toBe(0);
+});
+
 test.each([['PEN', 12], ['USD', 39]])('cotiza y vende accesorios simples %s con costo unitario convertido a 3.7 más envío', async (monedaCompra, unitCost) => {
   const { service, lots } = quoteFixture();
   Object.assign(lots[0], { soloInventario: true, valor: { valorProducto: 20, monedaCompra,
