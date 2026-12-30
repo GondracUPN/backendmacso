@@ -18,6 +18,8 @@ test('ajusta pagos propios y restaura la asignación sin modificar fecha o impor
   await apply('mover');
   await expect(apply('normal')).resolves.toMatchObject({ ajustePago: { ciclo: '2026-09', tipos: { '2026-09': 'normal' } } });
   await expect(apply('restaurar')).resolves.toMatchObject({ ajustePago: null, fecha: '2026-08-23', monto: 700 });
+  Object.assign(row, { metodoPago: 'credito', concepto: 'cashback', tarjeta: 'io', monto: -30 });
+  await expect(apply('mover')).resolves.toMatchObject({ ajustePago: { ciclo: '2026-09' }, monto: -30 });
   row.concepto = 'comida';
   await expect(apply('normal')).rejects.toThrow(BadRequestException);
 });

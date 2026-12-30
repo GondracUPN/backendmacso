@@ -452,12 +452,15 @@ export class GastosService {
 
   async ajustarPago(userId: number, role: Role, id: number, ciclo: string, accion: string) {
     const g = await this.findOneAuth(userId, role, id);
-    if (g.metodoPago !== 'debito' || g.concepto !== 'pago_tarjeta' || !g.tarjetaPago) {
+    const cashback = g.metodoPago === 'credito' && g.concepto === 'cashback' && g.tarjeta
+      && !/__REFUND__|devoluci[oó]n|reembols|refund/i.test(g.notas || '');
+    if (!cashback && (g.metodoPago !== 'debito' || g.concepto !== 'pago_tarjeta' || !g.tarjetaPago)) {
       throw new BadRequestException('Selecciona un pago de tarjeta.');
     }
     if (typeof ciclo !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(ciclo)) {
       throw new BadRequestException('Ciclo inválido.');
     }
+    if (cashback && (accion === 'mover' || accion === 'restaurar')) g.cicloOverride = null;
     if (accion === 'mover') {
       g.ajustePago = { ciclo };
     } else if (accion === 'restaurar') {
@@ -823,8 +826,8 @@ export class GastosService {
 
     if (dto.tarjeta !== undefined && dto.tarjeta !== g.tarjeta) g.tarjeta = isLoan ? String(dto.tarjeta).trim().toLowerCase() : dto.tarjeta ?? null;
 
-    if (g.concepto !== 'pago_tarjeta' || g.metodoPago !== 'debito' ||
-        (dto.tarjetaPago !== undefined && dto.tarjetaPago !== g.tarjetaPago)) {
+    if (g.concepto !== 'cashback' && (g.concepto !== 'pago_tarjeta' || g.metodoPago !== 'debito' ||
+        (dto.tarjetaPago !== undefined && dto.tarjetaPago !== g.tarjetaPago))) {
       g.ajustePago = null;
     }
     if (g.concepto === 'pago_tarjeta' && g.metodoPago === 'debito') {
